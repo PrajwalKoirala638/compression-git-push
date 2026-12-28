@@ -7,27 +7,29 @@
 # 4. Pushes at 100 files, about 1 GB, or 12 hours, whichever comes first.
 # 5. Commits before pulling. Retries failed pulls and pushes with a growing wait.
 # 6. Compresses a PDF only when it is completely downloaded.
-# 7. PDFs with more than 25 pages are compressed in blocks of 25 pages and merged.
+# 7. Each PDF is compressed whole. Digitally signed PDFs are not changed.
 # 8. A damaged PDF is DELETED (also when Git tracks it). A PDF that gives a bad
 #    compressed copy 3 times is also DELETED. Nothing is restored from Git.
-# 9. One copy runs per repository, with one PDF worker process at a time.
+# 9. One process runs per repository (no lock file), with one PDF worker process at a time.
 #
 # Run: python3 upload.py   (no arguments; change settings with environment variables)
 # Install: pip install --upgrade pymupdf pygit2 psutil
 # No external programs are run.
 #
 # SSH keys (~/.ssh/config is NOT read):
-#   SSH_KEY_PATH        private key file (empty = id_ed25519, id_ecdsa, id_rsa in ~/.ssh)
+#   SSH_KEY_PATH        private key file, or a folder of keys (default ~/.ssh)
 #   SSH_PUBLIC_KEY_PATH public key file (empty = private key path + .pub)
 #   SSH_KEY_PASSPHRASE  passphrase of the private key (never printed)
 #   SSH_USERNAME        user name when the remote URL has none (default git)
 #   SSH_USE_AGENT       1 = try the keys in ssh-agent first
 # The host name and port come from the remote URL; host keys from ~/.ssh/known_hosts.
-# HTTPS remotes use GIT_USERNAME and GIT_TOKEN.
+# Only SSH is used: an http(s) remote URL is rewritten to SSH and saved.
 # Git hooks, commit signing, Git LFS and submodules are not supported.
 
-import fcntl  # file locking
+import collections  # counting
+import filecmp  # byte comparison
 import glob  # wildcard file name matching
+import hashlib  # text fingerprints
 import multiprocessing  # worker processes with time limits
 import os  # files, paths and environment variables
 import platform  # operating system details
@@ -35,17 +37,19 @@ import pwd  # user name lookup
 import re  # regular expressions
 import shutil  # file copying, moving and disk usage
 import signal  # handling of stop signals
+import socket  # single-instance lock
 import sys  # arguments, output streams and exit
 import tempfile  # temporary files and folders
 import threading  # background log readers
 import time  # clock and sleeping
 import traceback  # details of unexpected errors
+import urllib.parse  # splits remote URLs
 from types import SimpleNamespace  # simple object with named attributes
 
 try:  # these packages are not part of Python
     import psutil  # finds files that other processes have open
     import pygit2  # Git operations without the git program
-    import pymupdf  # PDF checking, compression, splitting and merging
+    import pymupdf  # PDF checking, and compression
 except ImportError as import_error:  # one of them is missing
     sys.exit(
         f"upload.py: missing package ({import_error.name}). Run: pip install pymupdf pygit2 psutil"
@@ -98,7 +102,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     ),  # resolution
     (
         "PDF_IMAGE_QUALITY",
-        "75",
+        "65",
         "positive",
         "JPEG quality for recompressed images (1-100)",
     ),  # image quality
@@ -109,12 +113,6 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "Time limit for one compression",
     ),  # compression limit
     (
-        "PDF_CHUNK_PAGES",
-        "25",
-        "positive",
-        "Larger PDFs are split into blocks of this many pages",
-    ),  # block size
-    (
         "MAX_COMPRESSION_ATTEMPTS",
         "3",
         "positive",
@@ -124,7 +122,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "PDF_TIMEOUT_SECONDS",
         "21600",
         "positive",
-        "Time limit for one check or merge",
+        "Time limit for one check",
     ),  # check limit
     (
         "GIT_NETWORK_TIMEOUT_SECONDS",
@@ -175,18 +173,6 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "1 = delete damaged PDFs",
     ),  # deletion switch
     (
-        "INVALID_PDF_DELETE_AFTER_SECONDS",
-        "0",
-        "number",
-        "Age a damaged PDF needs before deletion",
-    ),  # deletion wait
-    (
-        "LOG_EVERY_SKIPPED_PDF",
-        "1",
-        "boolean",
-        "1 = log every skipped PDF",
-    ),  # skip messages
-    (
         "LOG_LEVEL_NUMBER",
         "1",
         "level",
@@ -194,9 +180,9 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     ),  # verbosity
     (
         "SSH_KEY_PATH",
-        "",
+        "~/.ssh",
         "text",
-        "Private SSH key (empty = the usual files in ~/.ssh)",
+        "Private SSH key file, or a folder of keys",
     ),  # private key
     (
         "SSH_PUBLIC_KEY_PATH",
@@ -217,16 +203,9 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "text",
         "Other log files to merge into this output",
     ),  # extra logs
-    (
-        "LOCK_FILE",
-        "auto",
-        "text",
-        "Lock file that prevents two copies running",
-    ),  # lock file
 )  # end of the option table
 
 LEVEL_NUMBERS = {
-    "TRACE": 0,
     "DEBUG": 1,
     "WARN": 3,
     "FATAL": 4,
@@ -238,25 +217,18 @@ DAMAGE_PATTERN = re.compile(  # warnings that show a PDF is damaged
 )  # end of the pattern
 
 configuration = SimpleNamespace(LOG_LEVEL_NUMBER=1)  # option values, filled at startup
-option_sources = {}  # where each option value came from
 
 runtime_state = SimpleNamespace(  # values that change while the script runs
-    options_applied=False,  # True once all options are loaded
+    skipped_pdfs={},  # path -> signature of PDFs left alone until they change
     work_directory="",  # private temporary folder
     staging_directory="",  # folder for atomic replacement
-    lock_handle=None,  # open lock file
+    lock_socket=None,  # held while this process runs
     repository=None,  # pygit2 repository object
-    invalid_pdfs={},  # path -> signature of PDFs skipped until they change
-    invalid_due={},  # path -> time of deletion (0 = keep)
     started=0,  # time the main loop began
     last_push=0,  # time of the last push
     last_heartbeat=0,  # time of the last status line
     cycle=0,  # passes through the main loop
-    staged_files=0,  # files now staged
-    staged_bytes=0,  # bytes now staged
-    seconds_since_push=0,  # age of the last push
     compressed=0,  # PDFs made smaller
-    split=0,  # PDFs compressed in blocks
     kept=0,  # PDFs kept unchanged
     oversized=0,  # PDFs too large for GitHub
     deleted=0,  # PDFs deleted
@@ -394,25 +366,9 @@ def apply_options():  # load and check all settings
         "DEBUG", "Reading settings from environment variables"
     )  # log the step
     for name, default, kind, _ in OPTION_DEFINITIONS:  # every option
-        source = (
-            "environment" if name in os.environ else "default"
-        )  # origin of the value
         value = os.environ.get(name, default)  # environment wins
         if value == "auto" and name == "REPOSITORY_DIRECTORY":  # not chosen
             value = os.getcwd()  # use the current folder
-        elif value == "auto" and name == "LOCK_FILE":  # not chosen
-            found = pygit2.discover_repository(
-                configuration.REPOSITORY_DIRECTORY
-            )  # find the Git folder
-            root = (
-                pygit2.Repository(found).workdir.rstrip("/")
-                if found
-                else configuration.REPOSITORY_DIRECTORY
-            )  # top folder
-            checksum = calculate_checksum(
-                os.fsencode(root)
-            )  # separates same-named repositories
-            value = f"/tmp/auto-sync-{root.rsplit('/', 1)[-1]}-{checksum}.lock"  # same name as the Bash script
         if kind in ("positive", "number", "level"):  # must be a whole number
             if not re.fullmatch(r"[0-9]+", value):  # digits only
                 report_option_error(
@@ -436,8 +392,6 @@ def apply_options():  # load and check all settings
                 f"invalid value '{value}' for {name}: out of range"
             )  # stop
         setattr(configuration, name, value)  # store the value
-        option_sources[name] = source  # store its origin
-    runtime_state.options_applied = True  # cleanup may now run
 
 
 def log_all_options():  # show every setting
@@ -446,7 +400,7 @@ def log_all_options():  # show every setting
         value = getattr(configuration, name)  # value in use
         write_log_message(
             "INFO",
-            f"OPTION {name}='{value}' [default '{default}'; from {option_sources[name]}] {description}",
+            f"OPTION {name}='{value}' [default '{default}'{"; from environment" if name in os.environ else ""}] {description}",
         )  # one line
     write_log_message("INFO", "===== END OF OPTIONS =====")  # closing line
 
@@ -459,7 +413,6 @@ class RemoteCallbacks(pygit2.RemoteCallbacks):  # supplies keys and collects rej
         super().__init__()  # set up the base class
         self.ssh_settings = ssh_settings  # key paths, user and agent switch
         self.ssh_credentials = None  # keys still to be offered
-        self.password_attempts = 0  # HTTPS tries so far
         self.rejected_references = []  # branches the server refused
         self.last_progress_time = 0.0  # limits progress messages
 
@@ -507,16 +460,6 @@ class RemoteCallbacks(pygit2.RemoteCallbacks):  # supplies keys and collects rej
             credential = next(self.ssh_credentials, None)  # take the next key
             if credential:  # one is left
                 return credential  # offer it
-        elif (
-            allowed_types & pygit2.enums.CredentialType.USERPASS_PLAINTEXT
-        ):  # HTTPS login
-            self.password_attempts += 1  # count the try
-            if self.password_attempts == 1 and os.environ.get(
-                "GIT_TOKEN"
-            ):  # try the token once
-                return pygit2.UserPass(
-                    os.environ.get("GIT_USERNAME", username), os.environ["GIT_TOKEN"]
-                )  # send it
         raise pygit2.GitError(
             "authentication failed: no (more) usable credentials"
         )  # give up
@@ -598,7 +541,13 @@ def push_remote(
 
 
 def inspect_pdf_file(path):  # verdict: 0 = valid, 1 = damaged, 2 = unchecked
-    result = {"verdict": 2, "reason": "", "pages": 0, "sizes": []}  # default answer
+    result = {
+        "verdict": 2,
+        "reason": "",
+        "sizes": [],
+        "text": [],
+        "signed": False,
+    }  # default answer
     write_log_message(
         "DEBUG", f"Opening {path} to check structure, pages and data streams"
     )  # log the step
@@ -622,6 +571,13 @@ def inspect_pdf_file(path):  # verdict: 0 = valid, 1 = damaged, 2 = unchecked
                     "DEBUG", f"Checking page {page.number + 1} of {document.page_count}"
                 )  # log the step
                 page.get_displaylist()  # parse the page content
+                text = "".join(page.get_text().split())  # ignore spaces and line breaks
+                result["text"].append(
+                    (
+                        len(text),
+                        hashlib.sha256(text.encode("utf-8", "replace")).digest(),
+                    )
+                )  # character count and fingerprint
             write_log_message(
                 "DEBUG",
                 f"All pages parsed; decoding {document.xref_length() - 1} internal objects",
@@ -634,7 +590,7 @@ def inspect_pdf_file(path):  # verdict: 0 = valid, 1 = damaged, 2 = unchecked
         except Exception as error:  # the content is broken
             result.update(verdict=1, reason=f"unreadable content: {error}")  # damaged
             return result  # done
-        result["pages"] = document.page_count  # number of pages
+        result["signed"] = document.get_sigflags() > 0  # has a digital signature
         warnings = pymupdf.TOOLS.mupdf_warnings()  # what the library noticed
         write_log_message(
             "DEBUG", f"PDF library warnings for {path}: {warnings or 'none'}"
@@ -645,28 +601,18 @@ def inspect_pdf_file(path):  # verdict: 0 = valid, 1 = damaged, 2 = unchecked
             result.update(
                 verdict=1, reason=warnings or "the file structure had to be repaired"
             )  # damaged
-        elif result["pages"] == 0:  # empty document
+        elif not result["sizes"]:  # empty document
             result.update(verdict=1, reason="no pages")  # damaged
         else:  # nothing wrong
             result["verdict"] = 0  # valid
     return result  # hand back the findings
 
 
-def save_pdf(document, path):  # save compactly
-    document.save(
-        path, garbage=4, deflate=True, use_objstms=1
-    )  # drop unused data and deflate
+BITONAL_IMAGE_DPI = 200  # target for black-and-white scans (0 = leave them alone)
 
 
-def compress_page_range(
-    source_path, output_path, first_page, last_page, dots_per_inch, quality
-):  # compress pages
+def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole file
     with pymupdf.open(source_path, filetype="pdf") as document:  # open the source
-        write_log_message(
-            "DEBUG", f"Opened {source_path} to compress pages {first_page}-{last_page}"
-        )  # log the step
-        if last_page - first_page + 1 != document.page_count:  # only a block is wanted
-            document.select(range(first_page - 1, last_page))  # keep those pages
         threshold = dots_per_inch + dots_per_inch // 10  # 10% above the target
         write_log_message(
             "DEBUG",
@@ -677,35 +623,24 @@ def compress_page_range(
             dpi_target=dots_per_inch,
             quality=quality,
             bitonal=False,
-        )  # shrink images
-        write_log_message(
-            "DEBUG", "Images done; removing unused font characters"
-        )  # log the step
+        )  # shrink color and gray images
+        if BITONAL_IMAGE_DPI:  # second pass for 1-bit images only
+            document.rewrite_images(
+                dpi_threshold=BITONAL_IMAGE_DPI + BITONAL_IMAGE_DPI // 10,
+                dpi_target=BITONAL_IMAGE_DPI,
+                color=False,
+                gray=False,
+                bitonal=True,
+            )  # shrink very sharp black-and-white scans
         document.subset_fonts()  # keep only the used characters
-        save_pdf(document, output_path)  # write the copy
-        write_log_message(
-            "DEBUG",
-            f"Saved {output_path}: {format_bytes(os.path.getsize(output_path))}",
-        )  # log the step
-
-
-def merge_pdf_files(chunk_paths, output_path, source_path):  # join the blocks
-    with pymupdf.open() as merged_document:  # new empty document
-        for chunk_path in chunk_paths:  # blocks in order
-            write_log_message("DEBUG", f"Merging block {chunk_path}")  # log the step
-            with pymupdf.open(chunk_path) as chunk_document:  # open the block
-                merged_document.insert_pdf(chunk_document)  # append its pages
-        with pymupdf.open(source_path) as original_document:  # open the original
-            merged_document.set_metadata(
-                original_document.metadata
-            )  # copy title and author
-            table_of_contents = original_document.get_toc()  # read the bookmarks
-            if table_of_contents:  # there are some
-                merged_document.set_toc(table_of_contents)  # restore them
-        save_pdf(merged_document, output_path)  # write the result
-        write_log_message(
-            "DEBUG", f"Merged file saved: {format_bytes(os.path.getsize(output_path))}"
-        )  # log the step
+        document.save(
+            output_path,
+            garbage=4,
+            deflate=True,
+            deflate_images=True,
+            deflate_fonts=True,
+            use_objstms=1,
+        )  # drop unused data and deflate
 
 
 # ---------------- Worker processes ----------------
@@ -724,6 +659,9 @@ def execute_in_worker(
     except MemoryError:  # ran out of memory
         connection.send(("killed", "out of memory"))  # not the file's proven fault
     except Exception as error:  # the job failed
+        if re.search(r"memory|alloc", str(error), re.IGNORECASE):  # library ran out
+            connection.send(("killed", f"out of memory: {error}"))
+            return
         connection.send(
             ("error", f"{type(error).__name__}: {error}")
         )  # send the reason
@@ -778,15 +716,25 @@ def run_in_worker_process(
 # ---------------- Network retry ----------------
 
 
+def find_private_keys(location):  # a key file, or the keys in a folder
+    location = os.path.expanduser(location)  # expand ~
+    if not os.path.isdir(location):  # a single key file
+        return [location]  # use it
+    usual = [
+        os.path.join(location, name) for name in ("id_ed25519", "id_ecdsa", "id_rsa")
+    ]  # tried first
+    others = sorted(
+        path[:-4] for path in glob.glob(os.path.join(glob.escape(location), "*.pub"))
+    )  # any key that has a .pub file
+    return [
+        path for path in dict.fromkeys(usual + others) if os.path.isfile(path)
+    ]  # existing files, no duplicates
+
+
 def get_ssh_settings():  # options handed to network workers
-    default_keys = [
-        "~/.ssh/id_ed25519",
-        "~/.ssh/id_ecdsa",
-        "~/.ssh/id_rsa",
-    ]  # usual key files
     return {  # plain data can be sent to a process
         "private_keys": (
-            [configuration.SSH_KEY_PATH] if configuration.SSH_KEY_PATH else default_keys
+            find_private_keys(configuration.SSH_KEY_PATH or "~/.ssh")
         ),  # keys to try
         "public_key": configuration.SSH_PUBLIC_KEY_PATH,  # optional public key
         "username": configuration.SSH_USERNAME,  # fallback user
@@ -891,7 +839,7 @@ def log_statistics():  # totals so far
     )  # time
     write_log_message(
         "INFO",
-        f"STATS: compressed={runtime_state.compressed} (split={runtime_state.split}) kept-original={runtime_state.kept}",
+        f"STATS: compressed={runtime_state.compressed} kept-original={runtime_state.kept}",
     )  # PDFs
     write_log_message(
         "INFO",
@@ -907,7 +855,7 @@ def log_statistics():  # totals so far
     )  # uploads
 
 
-def log_heartbeat_if_due():  # periodic sign of life
+def log_heartbeat_if_due(files, size, age):  # periodic sign of life
     current_time = get_current_time()  # now
     if (
         current_time - runtime_state.last_heartbeat < configuration.HEARTBEAT_SECONDS
@@ -916,11 +864,11 @@ def log_heartbeat_if_due():  # periodic sign of life
     runtime_state.last_heartbeat = current_time  # restart the interval
     write_log_message(
         "INFO",
-        f"HEARTBEAT: files={runtime_state.staged_files}/{configuration.MAX_BATCH_SIZE}, bytes={runtime_state.staged_bytes}/{configuration.MAX_BATCH_BYTES}",
+        f"HEARTBEAT: files={files}/{configuration.MAX_BATCH_SIZE}, bytes={size}/{configuration.MAX_BATCH_BYTES}",
     )  # batch
     write_log_message(
         "INFO",
-        f"HEARTBEAT: time={runtime_state.seconds_since_push}s/{configuration.MAX_SECONDS_BETWEEN_PUSHES}s",
+        f"HEARTBEAT: time={age}s/{configuration.MAX_SECONDS_BETWEEN_PUSHES}s",
     )  # timer
     write_log_message(
         "INFO",
@@ -932,21 +880,16 @@ def log_heartbeat_if_due():  # periodic sign of life
 # ---------------- Startup checks ----------------
 
 
-def acquire_single_instance_lock():  # allow only one copy
-    runtime_state.lock_handle = open(
-        configuration.LOCK_FILE, "a"
-    )  # stays open while running
-    try:  # another copy may hold it
-        fcntl.flock(
-            runtime_state.lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB
-        )  # lock without waiting
-        write_log_message(
-            "DEBUG", f"Lock acquired: {configuration.LOCK_FILE}"
-        )  # log the step
-    except BlockingIOError:  # already locked
-        raise FatalError(
-            f"Another instance is already running (lock file {configuration.LOCK_FILE})."
-        )  # stop
+def acquire_single_instance_lock():  # one process per repository, no lock file
+    found = pygit2.discover_repository(configuration.REPOSITORY_DIRECTORY)
+    target = found or configuration.REPOSITORY_DIRECTORY  # .git folder if present
+    checksum = calculate_checksum(os.fsencode(os.path.realpath(target)))
+    name = f"\0auto-sync-{checksum}"  # leading NUL: Linux abstract socket, not a file
+    runtime_state.lock_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:  # the kernel lets only one process bind a name
+        runtime_state.lock_socket.bind(name)  # freed automatically when we exit
+    except OSError as error:
+        raise FatalError(f"Cannot lock; another instance is probably running: {error}")
 
 
 def enter_repository_root():  # open the repository
@@ -1010,14 +953,40 @@ def get_upstream_branch():  # local branch and its upstream
     return branch, branch.upstream  # both
 
 
+def to_ssh_url(url, username):  # http(s) URL -> SSH form; others unchanged
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return url
+    # any HTTPS user name, password and port are dropped
+    return f"{username}@{parts.netloc.rsplit('@', 1)[-1].split(':')[0]}:{parts.path.strip('/')}"
+
+
+def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
+    remotes = runtime_state.repository.remotes
+    for attribute, setter in (("url", "set_url"), ("push_url", "set_push_url")):
+        url = getattr(remotes[remote_name], attribute)
+        if url:
+            new_url = to_ssh_url(url, configuration.SSH_USERNAME)
+            if new_url != url:
+                getattr(remotes, setter)(remote_name, new_url)
+                write_log_message(
+                    "INFO", f"Changed {attribute} of '{remote_name}' to {new_url}"
+                )
+
+
 def verify_remote_access():  # test the login early
     _, upstream = get_upstream_branch()  # the upstream
+    convert_remote_to_ssh(upstream.remote_name)  # HTTPS becomes SSH
     remote = runtime_state.repository.remotes[upstream.remote_name]  # its remote
-    safe_url = re.sub(r"//[^/@]*@", "//***@", remote.url)  # hide tokens
+    if "://" in remote.url and not remote.url.startswith("ssh://"):  # HTTPS etc.
+        raise FatalError(
+            f"Remote '{remote.name}' is not SSH. "
+            f"Run: git remote set-url {remote.name} git@HOST:USER/REPO.git"
+        )  # stop without printing the URL, which may hold a password
     write_log_message(
-        "INFO", f"Upstream branch: {upstream.shorthand}; remote URL: {safe_url}"
+        "INFO", f"Upstream branch: {upstream.shorthand}; remote URL: {remote.url}"
     )  # announce
-    if configuration.SSH_KEY_PATH and not os.path.isfile(
+    if configuration.SSH_KEY_PATH and not os.path.exists(
         os.path.expanduser(configuration.SSH_KEY_PATH)
     ):  # wrong path
         raise FatalError(
@@ -1235,19 +1204,10 @@ def list_pdfs_to_compress(limit):  # ready PDFs, smallest first
             continue  # skip
         modified, size = signature  # split the pair
         if current_time - modified < configuration.PDF_SETTLE_SECONDS:  # too new
-            if configuration.LOG_EVERY_SKIPPED_PDF:  # messages wanted
-                write_decision_message(
-                    f"DENIED '{path}': changed too recently"
-                )  # report
+            write_decision_message(f"DENIED '{path}': changed too recently")  # report
             continue  # skip
-        if runtime_state.invalid_pdfs.get(path) == signature:  # known bad and unchanged
-            due = runtime_state.invalid_due.get(path, 0)  # deletion time
-            if not (due > 0 and current_time >= due):  # not yet due
-                write_log_message(
-                    "DEBUG",
-                    f"Skipping '{path}': it failed a check and has not changed since",
-                )  # log the step
-                continue  # skip
+        if runtime_state.skipped_pdfs.get(path) == signature:  # unchanged since skipped
+            continue
         write_log_message(
             "DEBUG",
             f"Candidate PDF '{path}': {format_bytes(size)}, last changed {current_time - modified}s ago",
@@ -1317,12 +1277,10 @@ def list_other_changed_files(room_files, room_bytes):  # non-PDF changes and del
 
 
 def describe_page_sizes(sizes):  # text such as "595x842 pt x 60"
-    counts = {}  # pages per size
-    for size in sizes:  # each page
-        counts[size] = counts.get(size, 0) + 1  # count it
     return ", ".join(
-        f"{width}x{height} pt x {count}" for (width, height), count in counts.items()
-    )  # join
+        f"{width}x{height} pt x {count}"
+        for (width, height), count in collections.Counter(sizes).items()
+    )  # one entry per page size
 
 
 def validate_pdf_before_opening(
@@ -1348,8 +1306,9 @@ def validate_source_pdf(path, label):  # check and log a PDF
         result = {
             "verdict": 2,
             "reason": result,
-            "pages": 0,
             "sizes": [],
+            "text": [],
+            "signed": False,
         }  # proves nothing
     if result["verdict"] == 1:  # damaged
         write_log_message(
@@ -1361,150 +1320,90 @@ def validate_source_pdf(path, label):  # check and log a PDF
         )  # report
     else:  # valid
         size = os.path.getsize(path)  # file size
-        average = format_bytes(size // result["pages"])  # size per page
+        pages = len(result["sizes"])  # page count
         write_log_message(
             "INFO",
-            f"VALID PDF '{label}': file {format_bytes(size)}, {result['pages']} page(s), average {average} per page, page sizes: {describe_page_sizes(result['sizes'])}",
+            f"VALID PDF '{label}': file {format_bytes(size)}, {pages} page(s), average {format_bytes(size // pages)} per page, page sizes: {describe_page_sizes(result['sizes'])}",
         )  # report
     return result  # findings
 
 
-def validate_compressed_pdf(path, expected_sizes, label):  # check a file we wrote
-    result = validate_source_pdf(path, label)  # damage check
-    if result["verdict"] != 0:  # not valid
-        return False  # reject
-    if result["sizes"] != expected_sizes:  # pages differ
-        write_log_message(
-            "WARN", f"VALIDATION FAILED '{label}': page count or page sizes differ"
-        )  # report
-        return False  # reject
-    return True  # accept
-
-
-def delete_bad_pdf(path):  # remove or skip a bad PDF
-    if not configuration.DELETE_INVALID_PDFS or os.path.islink(
-        path
-    ):  # deletion off, or a link
-        runtime_state.invalid_pdfs[path] = get_file_signature(
-            path
-        )  # skip until changed
-        runtime_state.invalid_due[path] = 0  # never delete
+def handle_invalid_pdf(path, signature, verdict):  # delete or skip a bad PDF
+    if (
+        verdict != 1  # not proven damaged
+        or not configuration.DELETE_INVALID_PDFS  # deletion is off
+        or os.path.islink(path)  # never delete a link
+    ):
+        runtime_state.skipped_pdfs[path] = signature  # leave it until it changes
         write_log_message("WARN", f"SKIPPED bad PDF '{path}': not deleted")  # report
         return  # keep the file
+    if get_file_signature(path) != signature or not is_pdf_finished_downloading(path):
+        return  # changed or in use; check again later
     try:  # deletion may fail
         remove_file(path)  # delete
     except OSError as error:  # failure
         raise FatalError(f"Failed to delete '{path}': {error}.")  # stop
-    runtime_state.invalid_pdfs.pop(path, None)  # forget it
-    runtime_state.invalid_due.pop(path, None)  # forget its timer
     runtime_state.deleted += 1  # count it
     write_log_message("WARN", f"DELETED bad PDF '{path}'")  # report
 
 
-def handle_invalid_pdf(path, signature, verdict):  # after a failed check
-    due = 0  # 0 = never delete
-    if (
-        verdict == 1 and configuration.DELETE_INVALID_PDFS and not os.path.islink(path)
-    ):  # proven damage
-        due = (
-            signature[0] + configuration.INVALID_PDF_DELETE_AFTER_SECONDS
-        )  # deletion time
-    runtime_state.invalid_pdfs[path] = signature  # do not retry until changed
-    runtime_state.invalid_due[path] = due  # remember the time
-    if due <= 0 or get_current_time() < due:  # not due
-        return  # wait
-    if get_file_signature(path) != signature:  # it changed
-        return  # check again later
-    if not is_pdf_finished_downloading(path):  # in use
-        return  # wait
-    delete_bad_pdf(path)  # delete it
-
-
-def compress_with_retries(
-    source_path, output_path, first_page, last_page, sizes, label
-):  # 0 good, 1 bad, 2 stopped
-    expected_sizes = sizes[first_page - 1 : last_page]  # pages the copy must have
-    result = 1  # assume failure
-    for attempt in range(
-        1, configuration.MAX_COMPRESSION_ATTEMPTS + 1
-    ):  # limited tries
-        remove_file(output_path)  # remove a previous copy
+def compare_page_text(before, after, label):  # True if every page kept its text
+    changed = 0
+    for number, (old, new) in enumerate(zip(before, after), 1):
+        if old == new:
+            verdict = "kept"
+        else:
+            verdict = "LOST" if new[0] < old[0] else "CHANGED"
+            changed += 1
         write_log_message(
-            "DEBUG",
-            f"Compression attempt {attempt}/{configuration.MAX_COMPRESSION_ATTEMPTS}: {label}",
-        )  # log the step
-        status, _ = run_in_worker_process(  # compress in a worker
-            f"compress {label}",
-            configuration.COMPRESSION_TIMEOUT_SECONDS,
-            compress_page_range,  # job and limit
-            source_path,
-            output_path,
-            first_page,
-            last_page,  # files and pages
-            configuration.PDF_IMAGE_DPI,
-            configuration.PDF_IMAGE_QUALITY,
-        )  # image settings
-        if status == "ok" and validate_compressed_pdf(
-            output_path, expected_sizes, f"{label} compressed"
-        ):  # good
-            return 0  # success
-        result = (
-            2 if status in ("timeout", "killed") else 1
-        )  # a stop does not prove a bad file
-        write_log_message(
-            "WARN",
-            f"BAD COPY '{label}': attempt {attempt}/{configuration.MAX_COMPRESSION_ATTEMPTS}",
-        )  # report
-    remove_file(output_path)  # leave no bad copy
-    return result  # reason
-
-
-def compress_in_chunks(path, source_path, output_path, sizes):  # split, compress, merge
-    block_size, page_total = configuration.PDF_CHUNK_PAGES, len(sizes)  # numbers
+            "INFO" if old == new else "WARN",
+            f"TEXT '{label}' page {number}: {old[0]} -> {new[0]} characters ({verdict})",
+        )
     write_log_message(
         "INFO",
-        f"SPLIT COMPRESSION '{path}': {page_total} pages in blocks of {block_size}",
-    )  # announce
-    with tempfile.TemporaryDirectory(
-        prefix="split.", dir=runtime_state.work_directory
-    ) as chunk_directory:  # scratch
-        chunk_paths = []  # finished blocks
-        for first_page in range(1, page_total + 1, block_size):  # each block
-            last_page = min(first_page + block_size - 1, page_total)  # its end
-            chunk_path = os.path.join(chunk_directory, f"{first_page}.pdf")  # its file
-            label = f"{path} pages {first_page}-{last_page}"  # its name
-            result = compress_with_retries(
-                source_path, chunk_path, first_page, last_page, sizes, label
-            )  # compress
-            if result != 0:  # failed
-                return result  # pass the reason on
-            chunk_paths.append(chunk_path)  # keep the order
-        for attempt in range(
-            1, configuration.MAX_COMPRESSION_ATTEMPTS + 1
-        ):  # limited merge tries
-            remove_file(output_path)  # remove a previous result
-            status, _ = run_in_worker_process(
-                f"merge {path}",
-                configuration.PDF_TIMEOUT_SECONDS,
-                merge_pdf_files,
-                chunk_paths,
-                output_path,
-                source_path,
-            )  # merge
-            if status == "ok" and validate_compressed_pdf(
-                output_path, sizes, f"{path} merged"
-            ):  # good
-                return 0  # success
-            write_log_message(
-                "WARN",
-                f"BAD MERGE '{path}': attempt {attempt}/{configuration.MAX_COMPRESSION_ATTEMPTS}",
-            )  # report
-            remove_file(output_path)  # delete the bad copy
-    return 1  # every merge failed
+        f"TEXT TOTAL '{label}': {sum(c for c, _ in before)} -> "
+        f"{sum(c for c, _ in after)} characters, {changed} page(s) differ",
+    )
+    return len(before) == len(after) and not changed
+
+
+def compress_with_retries(source_path, output_path, source, label):  # 0, 1, 2 or 3
+    stopped = False  # True once any attempt ran out of time or memory
+    delay = get_first_retry_delay()
+    for attempt in range(1, configuration.MAX_COMPRESSION_ATTEMPTS + 1):
+        remove_file(output_path)  # remove a previous copy
+        status, _ = run_in_worker_process(
+            f"compress {label}",
+            configuration.COMPRESSION_TIMEOUT_SECONDS,
+            compress_pdf,
+            source_path,
+            output_path,
+            configuration.PDF_IMAGE_DPI,
+            configuration.PDF_IMAGE_QUALITY,
+        )  # compress in a worker
+        if status == "ok":
+            copy = validate_source_pdf(output_path, f"{label} compressed")
+            if copy["verdict"] == 0 and copy["sizes"] == source["sizes"]:
+                if compare_page_text(source["text"], copy["text"], label):
+                    return 0  # good copy
+                remove_file(output_path)
+                return 3  # text differs; repeating would give the same result
+            stopped |= copy["verdict"] == 2  # the check itself could not finish
+        else:
+            stopped |= status in ("timeout", "killed")
+        write_log_message(
+            "WARN",
+            f"NO GOOD COPY '{label}': attempt {attempt}/{configuration.MAX_COMPRESSION_ATTEMPTS}",
+        )  # report
+        if attempt < configuration.MAX_COMPRESSION_ATTEMPTS:
+            wait_before_retry(delay)  # memory may be free again later
+            delay = get_next_retry_delay(delay)
+    remove_file(output_path)  # leave no bad copy
+    return 2 if stopped else 1  # only clearly bad copies count against the file
 
 
 def replace_original_atomically(
-    compressed_path, target_path, expected_signature, sizes
+    compressed_path, target_path, expected_signature
 ):  # one rename
     staging_path = ""  # not created yet
     try:  # leave the original alone on errors
@@ -1525,9 +1424,8 @@ def replace_original_atomically(
         )  # log the step
         shutil.copyfile(compressed_path, staging_path)  # copy the content
         shutil.copymode(target_path, staging_path)  # copy the permissions
-        if not validate_compressed_pdf(
-            staging_path, sizes, f"{target_path} replacement"
-        ):  # check again
+        if not filecmp.cmp(compressed_path, staging_path, shallow=False):
+            write_log_message("WARN", f"REPLACE SKIPPED '{target_path}': bad copy")
             return False  # keep the original
         if get_file_signature(target_path) != expected_signature:  # original changed
             write_log_message(
@@ -1548,23 +1446,16 @@ def replace_original_atomically(
 
 
 def test_compressor():  # prove the library works before deleting
-    write_log_message(
-        "DEBUG", "Testing that compression still works before any deletion"
-    )  # log the step
-    source_path = os.path.join(
-        runtime_state.work_directory, "selftest.pdf"
-    )  # test file
+    source_path = os.path.join(runtime_state.work_directory, "selftest.pdf")
     with pymupdf.open() as document:  # new document
         document.new_page()  # one blank page
         document.save(source_path)  # write it
     status, _ = run_in_worker_process(
         "self test",
         configuration.PDF_TIMEOUT_SECONDS,
-        compress_page_range,
+        compress_pdf,
         source_path,
         source_path + ".out",
-        1,
-        1,
         configuration.PDF_IMAGE_DPI,
         configuration.PDF_IMAGE_QUALITY,
     )  # compress it
@@ -1574,186 +1465,109 @@ def test_compressor():  # prove the library works before deleting
 
 def compress_and_stage_pdf(path, position):  # process one PDF
     input_path = os.path.join(runtime_state.work_directory, "input.pdf")  # private copy
-    output_path = os.path.join(
-        runtime_state.work_directory, "output.pdf"
-    )  # compressed result
+    output_path = os.path.join(runtime_state.work_directory, "output.pdf")  # result
     signature = get_file_signature(path)  # state before work
-    write_log_message("DEBUG", f"File state before work: {signature}")  # log the step
     original_size = signature[1]  # size before
     write_log_message(
         "INFO", f"COMPRESSING {position} '{path}' ({format_bytes(original_size)})"
     )  # announce
-    write_log_message(
-        "DEBUG", f"Step 1/4 '{path}': checking the file before opening it"
-    )  # log the step
-    verdict, reason = validate_pdf_before_opening(
-        path
-    )  # check before opening or copying
-    if verdict != 0:  # failed the quick check
+    verdict, reason = validate_pdf_before_opening(path)  # quick check
+    if verdict != 0:  # failed
         write_log_message("WARN", f"PRE-CHECK FAILED '{path}': {reason}")  # report
         handle_invalid_pdf(path, signature, verdict)  # delete or skip
-        return  # never open or compress it
-    write_log_message(
-        "DEBUG", f"Step 2/4 '{path}': copying to {input_path} and checking it fully"
-    )  # log the step
-    shutil.copyfile(path, input_path)  # never read the live file
-    remove_file(output_path)  # clear old output
-    source_result = validate_source_pdf(input_path, path)  # check first
-    if source_result["verdict"] != 0:  # not usable
-        remove_file(input_path)  # delete the copy
-        handle_invalid_pdf(path, signature, source_result["verdict"])  # delete or skip
-        return  # done
-    sizes = source_result["sizes"]  # page sizes
-    write_log_message(
-        "DEBUG", f"Step 3/4 '{path}': compressing {len(sizes)} page(s)"
-    )  # log the step
-    used_split = len(sizes) > configuration.PDF_CHUNK_PAGES  # large document?
-    if used_split:  # yes
-        result = compress_in_chunks(path, input_path, output_path, sizes)  # in blocks
-    else:  # no
-        result = compress_with_retries(
-            input_path, output_path, 1, len(sizes), sizes, path
-        )  # at once
-    if get_file_signature(path) != signature:  # changed meanwhile
-        write_log_message(
-            "WARN", f"'{path}' changed during compression; it will be handled later."
-        )  # report
-        remove_file(input_path)  # delete the copy
-        remove_file(output_path)  # delete the result
-        return  # try later
-    write_log_message(
-        "DEBUG", f"Step 4/4 '{path}': verifying the result"
-    )  # log the step
-    usable = True  # may the result be used?
-    if result == 1:  # bad on every attempt
-        verify_free_disk_space()  # a full disk must not cause deletion
-        test_compressor()  # nor a broken library
-        remove_file(input_path)  # delete the copy
-        remove_file(output_path)  # delete the result
-        delete_bad_pdf(path)  # give up on this PDF
-        return  # done
-    if result != 0:  # timed out or killed
-        write_log_message(
-            "WARN", f"'{path}': compression was stopped; keeping the original"
-        )  # report
-        usable = False  # keep the original
-    output_signature = get_file_signature(output_path)  # result details
-    compressed_size = output_signature[1] if output_signature else 0  # result size
-    write_log_message(
-        "DEBUG",
-        f"Size comparison '{path}': original {format_bytes(original_size)}, compressed {format_bytes(compressed_size)}",
-    )  # log the step
-    runtime_state.bytes_before += original_size  # add to the total
-    if usable:  # final check
-        usable = validate_compressed_pdf(
-            output_path, sizes, f"{path} final"
-        )  # pages must match
-    replaced = replace_failed = False  # nothing done yet
-    if usable and compressed_size < original_size:  # worth replacing
-        replaced = replace_original_atomically(
-            output_path, path, signature, sizes
-        )  # replace
-        replace_failed = not replaced  # remember a failure
-    if replaced:  # compressed
-        runtime_state.compressed += 1  # count it
-        runtime_state.split += int(used_split)  # count split ones
-        runtime_state.bytes_after += compressed_size  # add new size
-        write_log_message(
-            "INFO",
-            f"COMPRESSED '{path}': {format_bytes(original_size)} -> {format_bytes(compressed_size)}",
-        )  # report
-    else:  # unchanged
-        runtime_state.kept += 1  # count it
-        runtime_state.bytes_after += original_size  # add old size
-        if replace_failed:  # replacement failed
-            write_log_message(
-                "WARN", f"KEPT ORIGINAL '{path}': replacement did not complete"
-            )  # report
-        elif not usable:  # bad copy
-            write_log_message(
-                "WARN", f"KEPT ORIGINAL '{path}': compressed copy failed validation"
-            )  # report
-        else:  # no gain
-            write_log_message(
-                "INFO", f"KEPT ORIGINAL '{path}': compressed copy was not smaller"
-            )  # report
-    write_log_message("DEBUG", "Removing temporary files")  # log the step
-    remove_file(input_path)  # clean up
-    remove_file(output_path)  # clean up
-    verdict = validate_source_pdf(path, path)["verdict"]  # check what will be committed
-    if verdict != 0:  # not usable
-        handle_invalid_pdf(path, get_file_signature(path), verdict)  # delete or skip
-        return  # do not stage
-    final_signature = get_file_signature(path)  # current state
-    if final_signature[1] > configuration.GITHUB_MAX_FILE_BYTES:  # too large
+        return  # never open it
+    try:  # always remove the temporary files
+        shutil.copyfile(path, input_path)  # never read the live file
+        source = validate_source_pdf(input_path, path)  # full check
+        if source["verdict"] != 0:  # not usable
+            handle_invalid_pdf(path, signature, source["verdict"])  # delete or skip
+            return
+        final_size = original_size  # unless replaced
+        if source["signed"]:  # rewriting would break the signature
+            write_log_message("INFO", f"KEPT ORIGINAL '{path}': digitally signed")
+        else:
+            result = compress_with_retries(input_path, output_path, source, path)
+            if get_file_signature(path) != signature:  # changed meanwhile
+                write_log_message(
+                    "WARN", f"'{path}' changed; it will be handled later."
+                )
+                return
+            if result == 1:  # bad on every attempt
+                verify_free_disk_space()  # a full disk must not cause deletion
+                test_compressor()  # nor a broken library
+                handle_invalid_pdf(path, signature, 1)  # give up on this PDF
+                return
+            if result == 2:  # out of time or memory: do not upload it uncompressed
+                runtime_state.skipped_pdfs[path] = signature  # retried after restart
+                write_log_message(
+                    "WARN", f"NOT UPLOADED '{path}': compression did not finish"
+                )
+                return
+            compressed = get_file_signature(output_path) if result == 0 else None
+            if result == 3:  # the original is uploaded so no text is lost
+                write_log_message("WARN", f"KEPT ORIGINAL '{path}': text would change")
+            elif compressed[1] >= original_size:  # no usable gain
+                write_log_message("INFO", f"KEPT ORIGINAL '{path}': no smaller copy")
+            elif replace_original_atomically(output_path, path, signature):
+                final_size = compressed[1]  # new size
+                runtime_state.compressed += 1  # count it
+                write_log_message(
+                    "INFO",
+                    f"COMPRESSED '{path}': {format_bytes(original_size)} -> {format_bytes(final_size)}",
+                )
+            else:  # replacement failed; try again later
+                return
+    finally:
+        remove_file(input_path)  # clean up
+        remove_file(output_path)  # clean up
+    runtime_state.kept += final_size == original_size  # count unchanged files
+    runtime_state.bytes_before += original_size  # totals
+    runtime_state.bytes_after += final_size
+    if final_size > configuration.GITHUB_MAX_FILE_BYTES:  # too large to upload
         exclude_oversized_file(path)  # ignore it
         runtime_state.oversized += 1  # count it
-        runtime_state.invalid_pdfs[path] = final_signature  # skip until changed
-        runtime_state.invalid_due[path] = 0  # never delete
-        return  # do not stage
+        runtime_state.skipped_pdfs[path] = get_file_signature(path)  # leave it
+        return
     stage_paths([path], f"Failed to stage '{path}'.")  # mark as processed
-    runtime_state.staged_bytes += final_signature[1]  # grow the batch
 
 
 def compress_pending_pdfs():  # compress until the batch is full
     room = configuration.MAX_BATCH_SIZE - count_staged_files()  # places left
     if room <= 0:  # batch full
-        return  # nothing to do
+        return
     pending_paths = list_pdfs_to_compress(room)  # ready files
-    if not pending_paths:  # none
-        return  # nothing to do
-    write_log_message(
-        "INFO", f"Found {len(pending_paths)} PDF(s) to compress."
-    )  # announce
+    if not pending_paths:
+        return
+    write_log_message("INFO", f"Found {len(pending_paths)} PDF(s) to compress.")
     verify_free_disk_space()  # check before heavy work
-    runtime_state.staged_bytes = count_staged_bytes()  # current batch size
     for index, path in enumerate(pending_paths, 1):  # one by one
-        if runtime_state.staged_bytes >= configuration.MAX_BATCH_BYTES:  # size limit
-            write_log_message(
-                "INFO", "Batch size limit reached; the rest waits."
-            )  # report
-            break  # stop
-        if not os.path.isfile(path) or not is_pdf_finished_downloading(
-            path
-        ):  # check again
-            continue  # skip
-        compress_and_stage_pdf(path, f"[{index}/{len(pending_paths)}]")  # process it
+        if count_staged_bytes() >= configuration.MAX_BATCH_BYTES:  # size limit
+            write_log_message("INFO", "Batch size limit reached; the rest waits.")
+            break
+        if os.path.isfile(path) and is_pdf_finished_downloading(path):  # check again
+            compress_and_stage_pdf(path, f"[{index}/{len(pending_paths)}]")
 
 
 # ---------------- Commit and push ----------------
 
 
-def refresh_batch_counters():  # update the push figures
-    runtime_state.staged_files = count_staged_files()  # file count
-    runtime_state.staged_bytes = count_staged_bytes()  # byte count
-    runtime_state.seconds_since_push = (
-        get_current_time() - runtime_state.last_push
-    )  # age
-    write_log_message(
-        "DEBUG",
-        f"Status: {runtime_state.staged_files} files, {runtime_state.staged_bytes} bytes, {runtime_state.seconds_since_push}s",
-    )  # report
+def get_batch_figures():  # (staged files, staged bytes, seconds since last push)
+    return (
+        count_staged_files(),
+        count_staged_bytes(),
+        get_current_time() - runtime_state.last_push,
+    )
 
 
-def is_batch_ready():  # has a push limit been reached?
-    if runtime_state.staged_files >= configuration.MAX_BATCH_SIZE:  # enough files
-        write_log_message(
-            "INFO", f"Push trigger: {runtime_state.staged_files} files staged."
-        )  # report
-    elif runtime_state.staged_bytes >= configuration.MAX_BATCH_BYTES:  # enough bytes
-        write_log_message(
-            "INFO", f"Push trigger: {runtime_state.staged_bytes} bytes staged."
-        )  # report
-    elif (
-        runtime_state.seconds_since_push >= configuration.MAX_SECONDS_BETWEEN_PUSHES
-    ):  # enough time
-        write_log_message(
-            "INFO",
-            f"Push trigger: {runtime_state.seconds_since_push}s since last push.",
-        )  # report
-    else:  # no limit reached
+def is_batch_ready(files, size, age):  # has a push limit been reached?
+    if (
+        files < configuration.MAX_BATCH_SIZE
+        and size < configuration.MAX_BATCH_BYTES
+        and age < configuration.MAX_SECONDS_BETWEEN_PUSHES
+    ):
         return False  # wait
-    return True  # push now
+    write_log_message("INFO", f"Push trigger: {files} files, {size} bytes, {age}s")
+    return True
 
 
 def stage_other_changed_files():  # stage everything else
@@ -1971,10 +1785,10 @@ def run_synchronization():  # startup and main loop
         )  # log the step
         compress_pending_pdfs()  # step 1: PDFs
         stage_other_changed_files()  # step 2: other files
-        refresh_batch_counters()  # step 3: figures
-        if is_batch_ready():  # step 4: limit reached
+        figures = get_batch_figures()  # step 3: figures
+        if is_batch_ready(*figures):  # step 4: limit reached
             push_batch()  # commit and push
-        log_heartbeat_if_due()  # status line
+        log_heartbeat_if_due(*figures)  # status line
         write_log_message(
             "DEBUG",
             f"Cycle {runtime_state.cycle} finished; sleeping {configuration.CHECK_INTERVAL_SECONDS}s",
@@ -1983,13 +1797,12 @@ def run_synchronization():  # startup and main loop
 
 
 def clean_up(exit_code):  # runs however the script ends
-    if not runtime_state.options_applied:  # nothing was started
+    if not runtime_state.work_directory:  # nothing was started
         return  # done
     write_log_message("INFO", f"Shutting down with exit code {exit_code}.")  # report
     if runtime_state.started:  # the loop ran
         log_statistics()  # final totals
-    if runtime_state.work_directory:  # scratch exists
-        shutil.rmtree(runtime_state.work_directory, ignore_errors=True)  # delete it
+    shutil.rmtree(runtime_state.work_directory, ignore_errors=True)  # delete it
 
 
 def raise_stop_signal(signal_number, frame):  # signal handler
