@@ -14,7 +14,7 @@
 #
 # Works with SHA-1 and SHA-256 repositories (local and remote must use the same one).
 # Run: python3 upload.py   (no arguments; change settings with environment variables)
-# Install: pip install --upgrade pymupdf psutil paramiko dulwich==1.2.22
+# Install: pip install pymupdf psutil paramiko dulwich
 # No external programs are run.
 #
 # SSH keys (~/.ssh/config is NOT read):
