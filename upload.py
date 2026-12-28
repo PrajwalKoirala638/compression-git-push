@@ -12,8 +12,9 @@
 #    The smaller copy replaces the original only if every page passes a health check and
 #    its words, pictures, links, comments, form fields, bookmarks and attachments still
 #    match. Otherwise the original is uploaded. Slight blurring is not detected.
-# 8. A PDF that fails the health check as damaged is DELETED (also when Git tracks it),
-#    unless DELETE_INVALID_PDFS=0. With no memory limit, a PDF that gives a bad compressed
+# 8. A PDF that cannot be opened or has an unreadable page is DELETED (also when Git
+#    tracks it), unless DELETE_INVALID_PDFS=0. A PDF that only causes library warnings
+#    but can be read is kept and uploaded unchanged. With no memory limit, a PDF that gives a bad compressed
 #    copy on every attempt is also DELETED. With a limit (the default) it is kept and not
 #    uploaded. Nothing is restored from Git.
 # 9. One process runs per repository (no lock file), with one PDF worker process at a time.
@@ -870,7 +871,13 @@ def inspect_pdf_file(
                 problems.append("; ".join(dict.fromkeys(warnings.splitlines())))
             where = f"'{label}' page {number + 1}/{total}"
             if problems:
-                write_log_message("WARN", f"PAGE BAD  {where}: {'; '.join(problems)}")
+                # an exception means unreadable; warnings alone mean MuPDF carried on
+                word = (
+                    "BAD "
+                    if first_error.startswith(f"page {number + 1}:")
+                    else "FLAWED"
+                )
+                write_log_message("WARN", f"PAGE {word} {where}: {'; '.join(problems)}")
             else:
                 note = (
                     f" (harmless warnings: {'; '.join(warnings.splitlines())})"
@@ -906,14 +913,15 @@ def inspect_pdf_file(
             "DEBUG",
             f"PDF library warnings for '{label}': {warnings or 'none'}",
         )
-        if document.is_repaired or DAMAGE_PATTERN.search(
-            warnings
-        ):  # repair or damage warning
-            result.update(
-                verdict=1, reason=warnings or "the file structure had to be repaired"
-            )  # damaged
-        elif not result["sizes"]:  # empty document
+        if not result["sizes"]:  # nothing to show at all
             result.update(verdict=1, reason="no pages")  # damaged
+        elif document.is_repaired or DAMAGE_PATTERN.search(warnings):
+            # MuPDF reported problems but could still read every page. That is not
+            # enough to delete a file: it is kept and uploaded unchanged (verdict 3).
+            reason = "; ".join(dict.fromkeys(warnings.splitlines()))
+            result.update(
+                verdict=3, reason=reason or "the structure had to be repaired"
+            )
         else:  # nothing wrong
             result["verdict"] = 0  # valid
             try:  # a failure here never marks the file as damaged
@@ -1815,6 +1823,11 @@ def validate_source_pdf(path, label):  # check and log a PDF
         write_log_message(
             "WARN", f"DAMAGED PDF '{label}': {result['reason']}"
         )  # report
+    elif result["verdict"] == 3:  # readable, but the library complained
+        write_log_message(
+            "WARN",
+            f"FLAWED PDF '{label}': {result['reason']}. It can still be read, so it is kept",
+        )
     elif result["verdict"] == 2:  # unchecked
         write_log_message(
             "WARN",
@@ -2141,6 +2154,20 @@ def compress_and_stage_pdf(path, position):  # process one PDF
         )
         shutil.copyfile(path, input_path)  # never read the live file
         source = validate_source_pdf(input_path, path)  # full check
+        if source["verdict"] == 3:  # keep the exact original: no compression
+            if get_file_signature(path) != signature:
+                return  # changed meanwhile; look again later
+            if original_size > configuration.GITHUB_MAX_FILE_BYTES:
+                exclude_oversized_file(path)
+                runtime_state.oversized += 1
+                runtime_state.skipped_pdfs[path] = signature
+                return
+            runtime_state.kept += 1
+            runtime_state.bytes_before += original_size
+            runtime_state.bytes_after += original_size
+            write_log_message("INFO", f"KEPT ORIGINAL '{path}': uploading it unchanged")
+            stage_paths([path], f"Failed to stage '{path}'.")
+            return
         if source["verdict"] != 0:  # not usable
             handle_invalid_pdf(path, signature, source["verdict"])  # delete or skip
             return
