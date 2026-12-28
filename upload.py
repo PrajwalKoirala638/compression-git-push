@@ -1639,6 +1639,7 @@ def replay_commit(commit_id, tip):  # the commit's changes on top of tip
     commit.tree = commit_tree(
         repository.object_store,
         [(path, sha, mode) for path, (mode, sha) in merged.items()],
+        repository.object_format,  # without this, the tree id is SHA-1
     )
     commit.parents = [tip]
     commit.author = original.author
