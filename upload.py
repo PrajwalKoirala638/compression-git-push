@@ -78,6 +78,18 @@ except ImportError as import_error:  # one of them is missing
 
 OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     (
+        "GIT_USER_NAME",
+        "Prajwal Koirala",
+        "text",
+        "Name written into commits; saved in .git/config",
+    ),
+    (
+        "GIT_USER_EMAIL",
+        "273113883+PrajwalKoirala638@users.noreply.github.com",
+        "text",
+        "Email written into commits; saved in .git/config",
+    ),
+    (
         "PDF_MEMORY_LIMIT_MB",
         "auto",
         "text",
@@ -2373,6 +2385,38 @@ def stage_other_changed_files():  # stage everything else
     stage_paths(paths, "Failed to stage additional files.")  # stage them
 
 
+# Makes sure commits can be signed with a name and email, before any slow work starts.
+# For each of the two: GIT_USER_NAME / GIT_USER_EMAIL wins if set; otherwise the value
+# already in the Git configuration is used; otherwise the script asks for it in the
+# terminal. New values are saved in this repository's .git/config only, so the global
+# Git settings stay as they are. Without a terminal (for example as a service) there
+# is nobody to ask, so the script stops and names the variable to set.
+def ensure_identity():
+    for key, variable, question in (
+        ("name", "GIT_USER_NAME", "Your name for Git commits: "),
+        ("email", "GIT_USER_EMAIL", "Your email for Git commits: "),
+    ):
+        value = getattr(configuration, variable).strip()
+        if not value:
+            if get_config_value((b"user",), key.encode()):
+                continue  # Git already knows it
+            if not sys.stdin.isatty():
+                raise FatalError(
+                    f"Git has no user.{key}. Set {variable} and run again."
+                )
+            while not value:  # ask again after an empty answer
+                try:
+                    value = input(question).strip()
+                except EOFError:
+                    raise FatalError(f"No user.{key} was entered.")
+        if any(character in value for character in "<>\n\0"):
+            raise FatalError(f"user.{key} must not contain < > or line breaks.")
+        config = runtime_state.repository.get_config()  # this repository only
+        config.set((b"user",), key.encode(), value.encode("utf-8", "surrogateescape"))
+        config.write_to_path()
+        write_log_message("INFO", f"Saved user.{key} = '{value}' in .git/config")
+
+
 # Returns the author text "Name <email>" from the Git configuration and stops if either
 # is missing.
 def get_identity():  # "Name <email>" from the Git configuration
@@ -2618,6 +2662,7 @@ def run_synchronization():  # startup and main loop
     )  # first message
     acquire_single_instance_lock()  # one copy only
     enter_repository_root()  # open the repository
+    ensure_identity()  # fail or ask now, not at the first commit
     prepare_atomic_staging_directory()  # replacement folder
     verify_remote_access()  # test the login
     runtime_state.work_directory = tempfile.mkdtemp(
