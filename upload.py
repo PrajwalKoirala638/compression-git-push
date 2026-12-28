@@ -7,18 +7,18 @@
 # 4. Pushes at 100 files, about 1 GB, or 12 hours, whichever comes first.
 # 5. Commits before pulling. Retries failed pulls and pushes with a growing wait.
 # 6. Compresses a PDF only when it is completely downloaded.
-# 7. Each PDF is compressed whole. Digitally signed PDFs are not changed.
+# 7. Each PDF is compressed whole, signed ones too (the signature stops being valid).
 # 8. A damaged PDF is DELETED (also when Git tracks it). A PDF that gives a bad
 #    compressed copy 3 times is also DELETED. Nothing is restored from Git.
 # 9. One process runs per repository (no lock file), with one PDF worker process at a time.
 #
+# Works with SHA-1 and SHA-256 repositories (local and remote must use the same one).
 # Run: python3 upload.py   (no arguments; change settings with environment variables)
-# Install: pip install --upgrade pymupdf pygit2 psutil
+# Install: pip install --upgrade pymupdf psutil paramiko dulwich==1.2.22
 # No external programs are run.
 #
 # SSH keys (~/.ssh/config is NOT read):
 #   SSH_KEY_PATH        private key file, or a folder of keys (default ~/.ssh)
-#   SSH_PUBLIC_KEY_PATH public key file (empty = private key path + .pub)
 #   SSH_KEY_PASSPHRASE  passphrase of the private key (never printed)
 #   SSH_USERNAME        user name when the remote URL has none (default git)
 #   SSH_USE_AGENT       1 = try the keys in ssh-agent first
@@ -29,6 +29,7 @@
 import collections  # counting
 import filecmp  # byte comparison
 import glob  # wildcard file name matching
+import importlib.metadata  # package versions
 import hashlib  # text fingerprints
 import multiprocessing  # worker processes with time limits
 import os  # files, paths and environment variables
@@ -48,11 +49,17 @@ from types import SimpleNamespace  # simple object with named attributes
 
 try:  # these packages are not part of Python
     import psutil  # finds files that other processes have open
-    import pygit2  # Git operations without the git program
+    import dulwich.client  # Git over SSH
+    import paramiko  # SSH connections
+    from dulwich import porcelain  # repository status
+    from dulwich.index import build_file_from_blob, commit_tree, index_entry_from_stat
+    from dulwich.object_store import ObjectStoreGraphWalker, iter_tree_contents
+    from dulwich.objects import Commit
+    from dulwich.repo import Repo
     import pymupdf  # PDF checking, and compression
 except ImportError as import_error:  # one of them is missing
     sys.exit(
-        f"upload.py: missing package ({import_error.name}). Run: pip install pymupdf pygit2 psutil"
+        f"upload.py: missing package ({import_error.name}). Run: pip install pymupdf psutil paramiko dulwich==1.2.22"
     )  # explain and stop
 
 # ---------------- Options (environment variable > default) ----------------
@@ -185,12 +192,6 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "Private SSH key file, or a folder of keys",
     ),  # private key
     (
-        "SSH_PUBLIC_KEY_PATH",
-        "",
-        "text",
-        "Public SSH key (empty = private key + .pub)",
-    ),  # public key
-    (
         "SSH_USERNAME",
         "git",
         "text",
@@ -223,7 +224,7 @@ runtime_state = SimpleNamespace(  # values that change while the script runs
     work_directory="",  # private temporary folder
     staging_directory="",  # folder for atomic replacement
     lock_socket=None,  # held while this process runs
-    repository=None,  # pygit2 repository object
+    repository=None,  # dulwich repository object
     started=0,  # time the main loop began
     last_push=0,  # time of the last push
     last_heartbeat=0,  # time of the last status line
@@ -408,133 +409,128 @@ def log_all_options():  # show every setting
 # ---------------- Network work (runs in a worker process) ----------------
 
 
-class RemoteCallbacks(pygit2.RemoteCallbacks):  # supplies keys and collects rejections
-    def __init__(self, ssh_settings):  # receive the SSH options
-        super().__init__()  # set up the base class
-        self.ssh_settings = ssh_settings  # key paths, user and agent switch
-        self.ssh_credentials = None  # keys still to be offered
-        self.rejected_references = []  # branches the server refused
-        self.last_progress_time = 0.0  # limits progress messages
-
-    def generate_ssh_credentials(self, username):  # one credential at a time
-        if self.ssh_settings["use_agent"] and os.environ.get(
-            "SSH_AUTH_SOCK"
-        ):  # an agent is running
-            write_log_message(
-                "DEBUG", f"Offering the keys held by ssh-agent as user {username}"
-            )  # log the step
-            yield pygit2.KeypairFromAgent(username)  # offer its keys first
-        for private_key in self.ssh_settings["private_keys"]:  # then each key file
-            private_key = os.path.expanduser(private_key)  # expand ~
-            if not os.path.isfile(private_key):  # no such file
-                write_log_message(
-                    "DEBUG", f"SSH key file {private_key} does not exist; skipping it"
-                )  # log the step
-                continue  # try the next one
-            public_key = os.path.expanduser(
-                self.ssh_settings["public_key"] or f"{private_key}.pub"
-            )  # public half
-            if not os.path.isfile(public_key):  # no public key file
-                public_key = None  # derive it from the private key
-            passphrase = os.environ.get(
-                "SSH_KEY_PASSPHRASE", ""
-            )  # read here so it is never logged
-            write_log_message(
-                "DEBUG", f"Offering SSH key file {private_key}"
-            )  # log the step
-            yield pygit2.Keypair(
-                username, public_key, private_key, passphrase
-            )  # offer this key
-
-    def credentials(self, url, username_from_url, allowed_types):  # called by libgit2
-        username = username_from_url or self.ssh_settings["username"]  # the URL wins
-        if (
-            allowed_types & pygit2.enums.CredentialType.USERNAME
-        ):  # only a name is wanted
-            return pygit2.Username(username)  # send the name
-        if allowed_types & pygit2.enums.CredentialType.SSH_KEY:  # an SSH key is wanted
-            if self.ssh_credentials is None:  # first request
-                self.ssh_credentials = self.generate_ssh_credentials(
-                    username
-                )  # prepare the list
-            credential = next(self.ssh_credentials, None)  # take the next key
-            if credential:  # one is left
-                return credential  # offer it
-        raise pygit2.GitError(
-            "authentication failed: no (more) usable credentials"
-        )  # give up
-
-    def sideband_progress(self, text):  # messages sent by the server
-        write_log_message("DEBUG", f"Server says: {text.strip()}")  # show them
-
-    def transfer_progress(self, statistics):  # download progress
-        finished = (
-            statistics.received_objects == statistics.total_objects
-        )  # last update
-        if (
-            finished or time.time() - self.last_progress_time >= 1
-        ):  # at most once a second
-            self.last_progress_time = time.time()  # remember when
-            write_log_message(
-                "DEBUG",
-                f"Downloading: {statistics.received_objects}/{statistics.total_objects} objects, {format_bytes(statistics.received_bytes)}",
-            )  # report
-
-    def push_transfer_progress(
-        self, objects_pushed, total_objects, bytes_pushed
-    ):  # upload progress
-        if (
-            objects_pushed == total_objects
-            or time.time() - self.last_progress_time >= 1
-        ):  # at most once a second
-            self.last_progress_time = time.time()  # remember when
-            write_log_message(
-                "DEBUG",
-                f"Uploading: {objects_pushed}/{total_objects} objects, {format_bytes(bytes_pushed)}",
-            )  # report
-
-    def push_update_reference(
-        self, reference_name, message
-    ):  # server answer per branch
-        write_log_message(
-            "DEBUG", f"Server answered for {reference_name}: {message or 'accepted'}"
-        )  # report
-        if message is not None:  # the branch was refused
-            self.rejected_references.append(
-                f"{reference_name}: {message}"
-            )  # remember why
+def acknowledge_object(walker, sha):  # Dulwich 1.2.22 only accepts SHA-1 ids here
+    ancestors = {sha}
+    while walker.heads:
+        walker.heads.difference_update(ancestors)
+        parents = set()
+        for commit_id in ancestors:
+            parents.update(walker.parents.get(commit_id) or [])
+            walker.parents[commit_id] = None
+        if not parents:
+            break
+        ancestors = parents
 
 
-def list_remote(git_directory, remote_name, ssh_settings):  # test the connection
-    remote = pygit2.Repository(git_directory).remotes[remote_name]  # open the remote
-    write_log_message(
-        "DEBUG", f"Connecting to remote '{remote_name}' to list its branches"
-    )  # log the step
-    listing = (
-        getattr(remote, "list_heads", None) or remote.ls_remotes
-    )  # name differs between versions
-    listing(callbacks=RemoteCallbacks(ssh_settings))  # ask for the branch list
+ObjectStoreGraphWalker.ack = acknowledge_object  # fix for SHA-256 fetches
 
 
-def fetch_remote(git_directory, remote_name, ssh_settings):  # download new commits
-    remote = pygit2.Repository(git_directory).remotes[remote_name]  # open the remote
-    write_log_message("DEBUG", f"Fetching from remote '{remote_name}'")  # log the step
-    remote.fetch(callbacks=RemoteCallbacks(ssh_settings))  # fetch
+class SSHConnection:  # what Dulwich reads from and writes to
+    def __init__(self, client, channel):
+        self.client, self.channel = client, channel
+        self.stream = channel.makefile("rb")
+        self.read = self.stream.read
+        self.stderr = channel.makefile_stderr("rb")
+
+    def write(self, data):
+        self.channel.sendall(data)
+        return len(data)
+
+    def can_read(self):
+        return self.channel.recv_ready()
+
+    def close(self):
+        self.channel.close()
+        self.client.close()
 
 
-def push_remote(
-    git_directory, remote_name, reference_specification, ssh_settings
-):  # upload commits
-    remote = pygit2.Repository(git_directory).remotes[remote_name]  # open the remote
-    callbacks = RemoteCallbacks(ssh_settings)  # keys and rejection list
-    write_log_message(
-        "DEBUG", f"Pushing {reference_specification} to '{remote_name}'"
-    )  # log the step
-    remote.push([reference_specification], callbacks=callbacks)  # push the branch
-    if callbacks.rejected_references:  # the server refused it
-        raise pygit2.GitError(
-            "push rejected: " + "; ".join(callbacks.rejected_references)
-        )  # report failure
+class ParamikoVendor(dulwich.client.SSHVendor):  # SSH without the ssh program
+    def __init__(self, ssh_settings):
+        self.ssh_settings = ssh_settings
+
+    def run_command(self, host, command, username=None, port=None, **unused):
+        client = paramiko.SSHClient()
+        client.load_system_host_keys()  # ~/.ssh/known_hosts; unknown hosts are refused
+        keys = [key for key in self.ssh_settings["private_keys"] if os.path.isfile(key)]
+        write_log_message("DEBUG", f"Connecting to {host} with keys {keys}")
+        client.connect(
+            host,
+            port=port or 22,
+            username=username or self.ssh_settings["username"],
+            key_filename=keys or None,
+            passphrase=os.environ.get("SSH_KEY_PASSPHRASE") or None,
+            allow_agent=bool(self.ssh_settings["use_agent"]),
+            look_for_keys=False,
+            timeout=60,
+        )
+        client.get_transport().set_keepalive(30)
+        channel = client.get_transport().open_session()
+        channel.exec_command(command if isinstance(command, str) else command.decode())
+        return SSHConnection(client, channel)
+
+
+class SSHClient(dulwich.client.SSHGitClient):
+    object_format_name = "sha1"
+
+    def _negotiate_receive_pack_capabilities(self, server_capabilities):
+        capabilities, agent = super()._negotiate_receive_pack_capabilities(
+            server_capabilities
+        )
+        if self.object_format_name == "sha256":  # Dulwich does not announce it
+            capabilities.add(b"object-format=sha256")
+        return capabilities, agent
+
+
+def parse_ssh_url(url):  # (user, host, port, path), or None if it is not SSH
+    if url.startswith("ssh://"):
+        parts = urllib.parse.urlsplit(url)
+        path = parts.path[1:] if parts.path.startswith("/~") else parts.path
+        return parts.username, parts.hostname, parts.port, path
+    match = re.fullmatch(r"(?:([^@/]+)@)?([^/:]+):(?!//)(.+)", url)
+    return (match[1], match[2], None, match[3]) if match else None
+
+
+def open_remote(repository, url, ssh_settings):  # (client, path on the server)
+    user, host, port, path = parse_ssh_url(url)
+    client = SSHClient(
+        host, port=port, username=user, vendor=ParamikoVendor(ssh_settings)
+    )
+    client.object_format_name = repository.object_format.name
+    return client, path
+
+
+def list_remote(root, url, ssh_settings):  # test the connection
+    with Repo(root) as repository:
+        client, path = open_remote(repository, url, ssh_settings)
+        references = client.get_refs(path).refs
+        local_length = len(repository.head())
+        if any(sha and len(sha) != local_length for sha in references.values()):
+            return "mismatch"  # one side is SHA-1 and the other SHA-256
+        return "ok"
+
+
+def fetch_remote(root, url, ssh_settings, merge_reference, tracking_reference):
+    with Repo(root) as repository:
+        client, path = open_remote(repository, url, ssh_settings)
+        result = client.fetch(path, repository, ref_prefix=[merge_reference])
+        repository.refs[tracking_reference] = result.refs[merge_reference]
+
+
+def push_remote(root, url, ssh_settings, merge_reference, tracking_reference):
+    with Repo(root) as repository:
+        client, path = open_remote(repository, url, ssh_settings)
+        commit_id = repository.head()
+        # Dulwich 1.2.22 always writes a SHA-1 pack checksum unless told otherwise
+        dulwich.client.DEFAULT_OBJECT_FORMAT = repository.object_format
+        result = client.send_pack(
+            path,
+            lambda references: {merge_reference: commit_id},
+            repository.generate_pack_data,
+        )
+        refused = (result.ref_status or {}).get(merge_reference)
+        if refused:
+            raise RuntimeError(f"push rejected: {refused}")
+        repository.refs[tracking_reference] = commit_id
 
 
 # ---------------- PDF work (runs in a worker process) ----------------
@@ -736,7 +732,6 @@ def get_ssh_settings():  # options handed to network workers
         "private_keys": (
             find_private_keys(configuration.SSH_KEY_PATH or "~/.ssh")
         ),  # keys to try
-        "public_key": configuration.SSH_PUBLIC_KEY_PATH,  # optional public key
         "username": configuration.SSH_USERNAME,  # fallback user
         "use_agent": configuration.SSH_USE_AGENT,  # agent switch
     }  # end of the settings
@@ -760,20 +755,20 @@ def wait_before_retry(delay):  # pause between attempts
     time.sleep(delay)  # wait
 
 
-def retry_network_function(label, function, *arguments):  # repeat until it works
-    attempt, delay = 0, get_first_retry_delay()  # counters
-    while True:  # loop until return
-        attempt += 1  # count the attempt
-        status, _ = run_in_worker_process(
+def retry_network_function(label, function, *arguments):  # value, or None = gave up
+    attempt, delay = 0, get_first_retry_delay()
+    while True:
+        attempt += 1
+        status, value = run_in_worker_process(
             label, configuration.GIT_NETWORK_TIMEOUT_SECONDS, function, *arguments
-        )  # try
-        if status == "ok":  # it worked
-            return True  # success
-        write_log_message("WARN", f"[{label}] attempt {attempt} failed.")  # report
-        if 0 < configuration.NETWORK_MAX_ATTEMPTS <= attempt:  # limit reached
-            return False  # give up
-        wait_before_retry(delay)  # pause
-        delay = get_next_retry_delay(delay)  # wait longer next time
+        )
+        if status == "ok":
+            return value or "ok"
+        write_log_message("WARN", f"[{label}] attempt {attempt} failed.")
+        if 0 < configuration.NETWORK_MAX_ATTEMPTS <= attempt:
+            return None
+        wait_before_retry(delay)
+        delay = get_next_retry_delay(delay)
 
 
 # ---------------- Extra logs ----------------
@@ -880,8 +875,17 @@ def log_heartbeat_if_due(files, size, age):  # periodic sign of life
 # ---------------- Startup checks ----------------
 
 
+def find_repository_root(directory):  # folder holding .git, or "" if none
+    directory = os.path.realpath(directory)
+    while not os.path.exists(os.path.join(directory, ".git")):
+        if directory == os.path.dirname(directory):
+            return ""
+        directory = os.path.dirname(directory)
+    return directory
+
+
 def acquire_single_instance_lock():  # one process per repository, no lock file
-    found = pygit2.discover_repository(configuration.REPOSITORY_DIRECTORY)
+    found = find_repository_root(configuration.REPOSITORY_DIRECTORY)
     target = found or configuration.REPOSITORY_DIRECTORY  # .git folder if present
     checksum = calculate_checksum(os.fsencode(os.path.realpath(target)))
     name = f"\0auto-sync-{checksum}"  # leading NUL: Linux abstract socket, not a file
@@ -893,43 +897,35 @@ def acquire_single_instance_lock():  # one process per repository, no lock file
 
 
 def enter_repository_root():  # open the repository
-    write_log_message(
-        "DEBUG", f"Looking for a Git repository at {configuration.REPOSITORY_DIRECTORY}"
-    )  # log the step
-    found = pygit2.discover_repository(
-        configuration.REPOSITORY_DIRECTORY
-    )  # find the Git folder
-    if (
-        not found or pygit2.Repository(found).workdir is None
-    ):  # none, or no working files
+    root = find_repository_root(configuration.REPOSITORY_DIRECTORY)
+    if not root:
         raise FatalError(
             f"'{configuration.REPOSITORY_DIRECTORY}' is not inside a Git repository."
-        )  # stop
-    repository = pygit2.Repository(found)  # open it
-    runtime_state.repository = repository  # keep it
-    root = repository.workdir.rstrip("/")  # top folder
+        )
     os.chdir(root)  # paths are relative to it
-    write_log_message("INFO", f"Watching repository: {root}")  # announce
-    if repository.index.conflicts:  # unresolved merge
-        raise FatalError("The repository has unresolved conflicts.")  # stop
+    repository = Repo(root)
+    runtime_state.repository = repository
+    write_log_message("INFO", f"Watching repository: {root}")
+    if repository.open_index().has_conflicts():
+        raise FatalError("The repository has unresolved conflicts.")
     if any(
-        os.path.isdir(os.path.join(repository.path, name))
+        os.path.isdir(os.path.join(repository.controldir(), name))
         for name in ("rebase-merge", "rebase-apply")
-    ):  # rebase
-        raise FatalError("A rebase is unfinished; finish or abort it first.")  # stop
+    ):
+        raise FatalError("A rebase is unfinished; finish or abort it first.")
     try:  # the file is optional
-        with open(".gitattributes", errors="replace") as attributes_file:  # open it
-            if "filter=lfs" in attributes_file.read():  # Git LFS is configured
+        with open(".gitattributes", errors="replace") as attributes_file:
+            if "filter=lfs" in attributes_file.read():
                 raise FatalError(
                     "This repository uses Git LFS, which is not supported."
-                )  # stop
-    except FileNotFoundError:  # no such file
-        pass  # that is fine
+                )
+    except FileNotFoundError:
+        pass
 
 
 def prepare_atomic_staging_directory():  # folder for safe replacement
     runtime_state.staging_directory = os.path.join(
-        runtime_state.repository.path, "auto-sync-tmp"
+        runtime_state.repository.controldir(), "auto-sync-tmp"
     )  # inside .git
     os.makedirs(runtime_state.staging_directory, exist_ok=True)  # create it
     for leftover in glob.glob(
@@ -941,16 +937,41 @@ def prepare_atomic_staging_directory():  # folder for safe replacement
     )  # announce
 
 
-def get_upstream_branch():  # local branch and its upstream
-    repository = runtime_state.repository  # short reference
-    if repository.head_is_unborn or repository.head_is_detached:  # no usable branch
-        raise FatalError("Check out a branch that has at least one commit.")  # stop
-    branch = repository.branches.local[repository.head.shorthand]  # current branch
-    if branch.upstream is None:  # nothing to push to
+def get_config_value(section, name):  # text from the Git configuration, or ""
+    try:
+        return runtime_state.repository.get_config_stack().get(section, name).decode()
+    except KeyError:
+        return ""
+
+
+def get_upstream_branch():  # current branch and where it is pushed
+    references = runtime_state.repository.refs
+    head = references.get_symrefs().get(b"HEAD", b"")
+    if not head.startswith(b"refs/heads/") or head not in references:
+        raise FatalError("Check out a branch that has at least one commit.")
+    branch = head[len(b"refs/heads/") :].decode()
+    remote = get_config_value((b"branch", branch.encode()), b"remote")
+    merge = get_config_value((b"branch", branch.encode()), b"merge").encode()
+    short = merge.removeprefix(b"refs/heads/").decode()
+    tracking = f"refs/remotes/{remote}/{short}".encode()
+    if not remote or not merge or tracking not in references:
         raise FatalError(
             "The current branch has no upstream. Run: git push -u origin <branch>"
-        )  # stop
-    return branch, branch.upstream  # both
+        )
+    return SimpleNamespace(
+        branch=branch,
+        remote=remote,
+        merge=merge,
+        tracking=tracking,
+        name=f"{remote}/{short}",
+        url=get_config_value((b"remote", remote.encode()), b"url"),
+        push_url=get_config_value((b"remote", remote.encode()), b"pushurl"),
+    )
+
+
+def count_commits(include, exclude):  # commits reachable from one but not the other
+    walker = runtime_state.repository.get_walker(include=[include], exclude=[exclude])
+    return sum(1 for _ in walker)
 
 
 def to_ssh_url(url, username):  # http(s) URL -> SSH form; others unchanged
@@ -962,47 +983,53 @@ def to_ssh_url(url, username):  # http(s) URL -> SSH form; others unchanged
 
 
 def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
-    remotes = runtime_state.repository.remotes
-    for attribute, setter in (("url", "set_url"), ("push_url", "set_push_url")):
-        url = getattr(remotes[remote_name], attribute)
-        if url:
-            new_url = to_ssh_url(url, configuration.SSH_USERNAME)
-            if new_url != url:
-                getattr(remotes, setter)(remote_name, new_url)
-                write_log_message(
-                    "INFO", f"Changed {attribute} of '{remote_name}' to {new_url}"
-                )
+    config = runtime_state.repository.get_config()
+    section = (b"remote", remote_name.encode())
+    for key in (b"url", b"pushurl"):
+        try:
+            url = config.get(section, key).decode()
+        except KeyError:
+            continue
+        new_url = to_ssh_url(url, configuration.SSH_USERNAME)
+        if new_url != url:
+            config.set(section, key, new_url.encode())
+            config.write_to_path()
+            write_log_message(
+                "INFO", f"Changed {key.decode()} of '{remote_name}' to {new_url}"
+            )
 
 
 def verify_remote_access():  # test the login early
-    _, upstream = get_upstream_branch()  # the upstream
-    convert_remote_to_ssh(upstream.remote_name)  # HTTPS becomes SSH
-    remote = runtime_state.repository.remotes[upstream.remote_name]  # its remote
-    if "://" in remote.url and not remote.url.startswith("ssh://"):  # HTTPS etc.
-        raise FatalError(
-            f"Remote '{remote.name}' is not SSH. "
-            f"Run: git remote set-url {remote.name} git@HOST:USER/REPO.git"
-        )  # stop without printing the URL, which may hold a password
+    remote = get_upstream_branch().remote
+    convert_remote_to_ssh(remote)  # HTTPS becomes SSH
+    upstream = get_upstream_branch()
+    for url in filter(None, (upstream.url, upstream.push_url)):
+        if not parse_ssh_url(url):
+            raise FatalError(
+                f"Remote '{remote}' is not SSH. "
+                f"Run: git remote set-url {remote} git@HOST:USER/REPO.git"
+            )  # stop without printing the URL, which may hold a password
     write_log_message(
-        "INFO", f"Upstream branch: {upstream.shorthand}; remote URL: {remote.url}"
-    )  # announce
+        "INFO", f"Upstream branch: {upstream.name}; remote URL: {upstream.url}"
+    )
     if configuration.SSH_KEY_PATH and not os.path.exists(
         os.path.expanduser(configuration.SSH_KEY_PATH)
-    ):  # wrong path
-        raise FatalError(
-            f"SSH_KEY_PATH '{configuration.SSH_KEY_PATH}' does not exist."
-        )  # stop
-    write_log_message(
-        "INFO", f"Testing the connection and login to '{remote.name}'"
-    )  # log the step
-    if not retry_network_function(
+    ):
+        raise FatalError(f"SSH_KEY_PATH '{configuration.SSH_KEY_PATH}' does not exist.")
+    result = retry_network_function(
         "list remote",
         list_remote,
         runtime_state.repository.path,
-        remote.name,
+        upstream.url,
         get_ssh_settings(),
-    ):  # connect
-        raise FatalError(f"Cannot reach remote '{remote.name}'.")  # stop
+    )
+    if not result:
+        raise FatalError(f"Cannot reach remote '{remote}'.")
+    if result == "mismatch":
+        raise FatalError(
+            "The local and remote repositories use different hash formats "
+            "(SHA-1 and SHA-256). Use a remote with the same format."
+        )
 
 
 def verify_free_disk_space():  # a full disk could damage files
@@ -1023,7 +1050,6 @@ def verify_free_disk_space():  # a full disk could damage files
 
 
 def log_environment_report():  # details for troubleshooting
-    repository = runtime_state.repository  # short reference
     try:  # the user may have no name
         user_name = pwd.getpwuid(os.getuid()).pw_name  # look it up
     except KeyError:  # unknown user
@@ -1038,7 +1064,7 @@ def log_environment_report():  # details for troubleshooting
     )  # system
     write_log_message(
         "INFO",
-        f"Packages: pygit2 {pygit2.__version__}, PyMuPDF {pymupdf.__version__}, psutil {psutil.__version__}",
+        f"Packages: dulwich {importlib.metadata.version('dulwich')}, paramiko {paramiko.__version__}, PyMuPDF {pymupdf.__version__}, psutil {psutil.__version__}",
     )  # packages
     write_log_message(
         "INFO",
@@ -1046,44 +1072,40 @@ def log_environment_report():  # details for troubleshooting
     )  # hardware
     write_log_message(
         "INFO",
-        f"Git: branch {repository.head.shorthand}, HEAD {str(repository.head.target)[:7]}",
-    )  # position
-    write_log_message(
-        "INFO",
-        f"Changes pending at startup: {len(repository.status(untracked_files='all'))} file(s)",
-    )  # changes
+        f"Git: branch {get_upstream_branch().branch}, "
+        f"HEAD {runtime_state.repository.head().decode()[:7]}, "
+        f"object format {runtime_state.repository.object_format.name}",
+    )
+    pending = get_paths_with_status(WORKTREE_CHANGED | WORKTREE_DELETED | STAGED_ANY)
+    write_log_message("INFO", f"Changes pending at startup: {len(pending)} file(s)")
 
 
 # ---------------- Git helpers ----------------
 
-WORKTREE_CHANGED = (
-    pygit2.GIT_STATUS_WT_NEW
-    | pygit2.GIT_STATUS_WT_MODIFIED
-    | pygit2.GIT_STATUS_WT_TYPECHANGE
-)  # not staged
-STAGED_PRESENT = (
-    pygit2.GIT_STATUS_INDEX_NEW
-    | pygit2.GIT_STATUS_INDEX_MODIFIED
-    | pygit2.GIT_STATUS_INDEX_TYPECHANGE
-)  # staged files
-STAGED_ANY = (
-    STAGED_PRESENT | pygit2.GIT_STATUS_INDEX_DELETED
-)  # including staged deletions
+WORKTREE_CHANGED, WORKTREE_DELETED, STAGED_PRESENT, STAGED_DELETED = 1, 2, 4, 8
+STAGED_ANY = STAGED_PRESENT | STAGED_DELETED
 
 
 def get_paths_with_status(flags):  # paths matching the flags
-    runtime_state.repository.index.read(False)  # notice outside changes
-    statuses = runtime_state.repository.status(untracked_files="all")  # all changes
-    return [  # collect matches
+    result = porcelain.status(runtime_state.repository.path, untracked_files="all")
+    found = {}
+    for name in [os.fsdecode(path) for path in result.unstaged]:
+        found[name] = WORKTREE_CHANGED if os.path.lexists(name) else WORKTREE_DELETED
+    for name in map(os.fsdecode, result.untracked):
+        found[name] = found.get(name, 0) | WORKTREE_CHANGED
+    for kind, paths in result.staged.items():
+        bit = STAGED_DELETED if kind == "delete" else STAGED_PRESENT
+        for name in map(os.fsdecode, paths):
+            found[name] = found.get(name, 0) | bit
+    return [
         path
-        for path, status in statuses.items()  # each changed path
-        if status & flags
-        and (os.path.islink(path) or not os.path.isdir(path))  # folders are submodules
-    ]  # end of the list
+        for path, status in found.items()
+        if status & flags and (os.path.islink(path) or not os.path.isdir(path))
+    ]
 
 
 def is_tracked(path):  # does Git know the file?
-    return path in runtime_state.repository.index  # look in the index
+    return os.fsencode(path) in runtime_state.repository.open_index()
 
 
 def count_staged_files():  # files waiting for a commit
@@ -1097,34 +1119,17 @@ def count_staged_bytes():  # size of staged files
     return sum(signature[1] for signature in signatures if signature)  # total
 
 
-def stage_paths(paths, failure_message):  # like "git add"
-    try:  # staging may fail
-        index = runtime_state.repository.index  # staging area
-        index.read(False)  # load the current state
-        for path in paths:  # each file
-            if os.path.lexists(path):  # it exists
-                index.add(path)  # stage it
-                write_log_message("DEBUG", f"[stage] add '{path}'")  # report
-            elif path in index:  # it was deleted
-                index.remove(path)  # stage the deletion
-                write_log_message("DEBUG", f"[stage] remove '{path}'")  # report
-        index.write()  # save the staging area
-    except (pygit2.GitError, OSError) as error:  # failure
-        raise FatalError(f"{failure_message} ({error})")  # stop
+def stage_paths(paths, failure_message):  # like "git add", including deletions
+    try:
+        runtime_state.repository.get_worktree().stage(paths)
+    except Exception as error:
+        raise FatalError(f"{failure_message} ({error})")
+    for path in paths:
+        write_log_message("DEBUG", f"[stage] '{path}'")
 
 
 def add_local_ignore_rule(rule):  # ignore without editing .gitignore
-    git_directory = runtime_state.repository.path  # .git folder
-    try:  # linked worktrees share another folder
-        with open(
-            os.path.join(git_directory, "commondir")
-        ) as common_file:  # pointer file
-            git_directory = os.path.join(
-                git_directory, common_file.read().strip()
-            )  # follow it
-    except FileNotFoundError:  # normal repository
-        pass  # keep .git
-    exclude_path = os.path.join(git_directory, "info", "exclude")  # private ignore file
+    exclude_path = os.path.join(runtime_state.repository.commondir(), "info", "exclude")
     os.makedirs(os.path.dirname(exclude_path), exist_ok=True)  # make its folder
     try:  # it may not exist yet
         with open(exclude_path, "rb") as exclude_file:  # open for reading
@@ -1230,9 +1235,7 @@ def list_other_changed_files(room_files, room_bytes):  # non-PDF changes and del
     paths = [
         path for path in get_paths_with_status(WORKTREE_CHANGED) if not is_pdf(path)
     ]  # changes
-    paths += get_paths_with_status(
-        pygit2.GIT_STATUS_WT_DELETED
-    )  # deletions of any type
+    paths += get_paths_with_status(WORKTREE_DELETED)  # deletions of any type
     write_log_message(
         "DEBUG",
         f"Non-PDF search: {len(paths)} change(s), room for {room_files} file(s) and {format_bytes(max(room_bytes, 0))}",
@@ -1483,40 +1486,39 @@ def compress_and_stage_pdf(path, position):  # process one PDF
             handle_invalid_pdf(path, signature, source["verdict"])  # delete or skip
             return
         final_size = original_size  # unless replaced
-        if source["signed"]:  # rewriting would break the signature
-            write_log_message("INFO", f"KEPT ORIGINAL '{path}': digitally signed")
-        else:
-            result = compress_with_retries(input_path, output_path, source, path)
-            if get_file_signature(path) != signature:  # changed meanwhile
-                write_log_message(
-                    "WARN", f"'{path}' changed; it will be handled later."
-                )
-                return
-            if result == 1:  # bad on every attempt
-                verify_free_disk_space()  # a full disk must not cause deletion
-                test_compressor()  # nor a broken library
-                handle_invalid_pdf(path, signature, 1)  # give up on this PDF
-                return
-            if result == 2:  # out of time or memory: do not upload it uncompressed
-                runtime_state.skipped_pdfs[path] = signature  # retried after restart
-                write_log_message(
-                    "WARN", f"NOT UPLOADED '{path}': compression did not finish"
-                )
-                return
-            compressed = get_file_signature(output_path) if result == 0 else None
-            if result == 3:  # the original is uploaded so no text is lost
-                write_log_message("WARN", f"KEPT ORIGINAL '{path}': text would change")
-            elif compressed[1] >= original_size:  # no usable gain
-                write_log_message("INFO", f"KEPT ORIGINAL '{path}': no smaller copy")
-            elif replace_original_atomically(output_path, path, signature):
-                final_size = compressed[1]  # new size
-                runtime_state.compressed += 1  # count it
-                write_log_message(
-                    "INFO",
-                    f"COMPRESSED '{path}': {format_bytes(original_size)} -> {format_bytes(final_size)}",
-                )
-            else:  # replacement failed; try again later
-                return
+        if source["signed"]:  # compressed like any other PDF
+            write_log_message(
+                "WARN", f"SIGNED PDF '{path}': compressing makes its signature invalid"
+            )
+        result = compress_with_retries(input_path, output_path, source, path)
+        if get_file_signature(path) != signature:  # changed meanwhile
+            write_log_message("WARN", f"'{path}' changed; it will be handled later.")
+            return
+        if result == 1:  # bad on every attempt
+            verify_free_disk_space()  # a full disk must not cause deletion
+            test_compressor()  # nor a broken library
+            handle_invalid_pdf(path, signature, 1)  # give up on this PDF
+            return
+        if result == 2:  # out of time or memory: do not upload it uncompressed
+            runtime_state.skipped_pdfs[path] = signature  # retried after restart
+            write_log_message(
+                "WARN", f"NOT UPLOADED '{path}': compression did not finish"
+            )
+            return
+        compressed = get_file_signature(output_path) if result == 0 else None
+        if result == 3:  # the original is uploaded so no text is lost
+            write_log_message("WARN", f"KEPT ORIGINAL '{path}': text would change")
+        elif compressed[1] >= original_size:  # no usable gain
+            write_log_message("INFO", f"KEPT ORIGINAL '{path}': no smaller copy")
+        elif replace_original_atomically(output_path, path, signature):
+            final_size = compressed[1]  # new size
+            runtime_state.compressed += 1  # count it
+            write_log_message(
+                "INFO",
+                f"COMPRESSED '{path}': {format_bytes(original_size)} -> {format_bytes(final_size)}",
+            )
+        else:  # replacement failed; try again later
+            return
     finally:
         remove_file(input_path)  # clean up
         remove_file(output_path)  # clean up
@@ -1583,8 +1585,15 @@ def stage_other_changed_files():  # stage everything else
     stage_paths(paths, "Failed to stage additional files.")  # stage them
 
 
+def get_identity():  # "Name <email>" from the Git configuration
+    name = get_config_value((b"user",), b"name")
+    email = get_config_value((b"user",), b"email")
+    if not name or not email:
+        raise FatalError("Set user.name and user.email in your Git configuration.")
+    return f"{name} <{email}>".encode()
+
+
 def commit_staged_batch():  # record the batch
-    repository = runtime_state.repository  # short reference
     paths = get_paths_with_status(STAGED_ANY)  # staged files
     timestamp = time.strftime(
         "%Y-%m-%d %H:%M:%S UTC", time.gmtime()
@@ -1592,118 +1601,138 @@ def commit_staged_batch():  # record the batch
     message = f"Auto-sync commit ({len(paths)} files) - {timestamp}"  # commit message
     for path in paths:  # each file
         write_log_message("DEBUG", f"[commit-file] {path}")  # list it
-    try:  # committing may fail
-        author = repository.default_signature  # configured name and email
-        tree = repository.index.write_tree()  # snapshot of the index
-        write_log_message("INFO", f"Creating commit: {message}")  # log the step
-        repository.create_commit(
-            "HEAD", author, author, message, tree, [repository.head.target]
-        )  # commit
-        write_log_message(
-            "INFO", f"Commit created: {str(repository.head.target)[:7]}"
-        )  # log the step
-    except (pygit2.GitError, KeyError) as error:  # failure
-        raise FatalError(
-            f"Git commit failed (are user.name and user.email set?): {error}"
-        )  # stop
+    identity = get_identity()
+    write_log_message("INFO", f"Creating commit: {message}")
+    try:
+        commit_id = runtime_state.repository.get_worktree().commit(
+            message=message.encode(), author=identity, committer=identity
+        )
+    except Exception as error:
+        raise FatalError(f"Git commit failed: {error}")
+    write_log_message("INFO", f"Commit created: {commit_id.decode()[:7]}")
+
+
+def get_tree_files(commit_id):  # path -> (mode, object id) of one commit
+    store = runtime_state.repository.object_store
+    tree = runtime_state.repository[commit_id].tree
+    return {e.path: (e.mode, e.sha) for e in iter_tree_contents(store, tree)}
+
+
+def replay_commit(commit_id, tip):  # the commit's changes on top of tip
+    repository = runtime_state.repository
+    original = repository[commit_id]
+    base = get_tree_files(original.parents[0])
+    theirs, ours = get_tree_files(commit_id), get_tree_files(tip)
+    merged = dict(ours)
+    for path in base.keys() | theirs.keys():
+        if base.get(path) == theirs.get(path):
+            continue  # this commit did not change it
+        if ours.get(path) not in (base.get(path), theirs.get(path)):
+            raise FatalError("Rebase conflict while pulling; a person must resolve it.")
+        if path in theirs:
+            merged[path] = theirs[path]
+        else:
+            merged.pop(path, None)
+    if merged == ours:
+        return tip  # already upstream
+    commit = Commit()
+    commit.tree = commit_tree(
+        repository.object_store,
+        [(path, sha, mode) for path, (mode, sha) in merged.items()],
+    )
+    commit.parents = [tip]
+    commit.author = original.author
+    commit.author_time = original.author_time
+    commit.author_timezone = original.author_timezone
+    commit.committer = get_identity()
+    commit.commit_time = get_current_time()
+    commit.commit_timezone = 0
+    commit.message = original.message
+    repository.object_store.add_object(commit)
+    return commit.get_id(repository.object_format)
+
+
+def update_working_files(old_id, new_id):  # like a checkout that never loses edits
+    repository = runtime_state.repository
+    old, new = get_tree_files(old_id), get_tree_files(new_id)
+    changed = sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
+    dirty = set(get_paths_with_status(15))  # every kind of local change
+    for path in changed:
+        name = os.fsdecode(path)
+        if name in dirty or (path not in old and os.path.lexists(name)):
+            raise FatalError(
+                f"Uncommitted '{name}' clashes with an incoming change; nothing was changed."
+            )
+    index = repository.open_index()
+    for path in changed:  # deletions first, so a folder can replace a file
+        if path not in new:
+            name = os.fsdecode(path)
+            remove_file(name)
+            del index[path]
+            if os.path.dirname(name):
+                try:
+                    os.removedirs(os.path.dirname(name))
+                except OSError:
+                    pass  # the folder is not empty
+    for path in changed:
+        if path in new:
+            mode, sha = new[path]
+            name = os.fsdecode(path)
+            os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
+            remove_file(name)
+            status = build_file_from_blob(repository[sha], mode, os.fsencode(name))
+            index[path] = index_entry_from_stat(status, sha, mode=mode)
+    index.write()
 
 
 def rebase_onto_upstream():  # replay local commits on the remote ones
-    repository = runtime_state.repository  # short reference
-    _, upstream = get_upstream_branch()  # upstream branch
-    local_id, upstream_id = repository.head.target, upstream.target  # both tips
-    write_log_message(
-        "DEBUG",
-        f"Comparing local {str(local_id)[:7]} with remote {str(upstream_id)[:7]}",
-    )  # log the step
-    if repository.ahead_behind(local_id, upstream_id)[1] == 0:  # nothing new remotely
-        write_log_message(
-            "DEBUG", "No new commits on the remote; no rebase needed"
-        )  # log the step
-        return  # no rebase needed
-    walker = repository.walk(
-        local_id, pygit2.enums.SortMode.TOPOLOGICAL | pygit2.enums.SortMode.REVERSE
-    )  # oldest first
-    walker.hide(upstream_id)  # only local commits
-    tip = repository[upstream_id]  # start at the remote tip
-    for commit in walker:  # each local commit
-        write_log_message(
-            "DEBUG", f"Replaying local commit {str(commit.id)[:7]}"
-        )  # log the step
-        if len(commit.parents) != 1:  # merge commit
+    repository = runtime_state.repository
+    upstream = get_upstream_branch()
+    local_id, upstream_id = repository.head(), repository.refs[upstream.tracking]
+    if count_commits(upstream_id, local_id) == 0:  # nothing new remotely
+        return
+    walker = repository.get_walker(
+        include=[local_id], exclude=[upstream_id], order="topo", reverse=True
+    )
+    tip = upstream_id
+    for entry in walker:  # oldest first
+        if len(entry.commit.parents) != 1:
             raise FatalError(
                 "A local merge commit cannot be rebased; a person must resolve it."
-            )  # stop
-        merged_index = repository.merge_trees(
-            commit.parents[0].tree, tip.tree, commit.tree
-        )  # apply in memory
-        if merged_index.conflicts:  # both changed the same thing
-            raise FatalError(
-                "Rebase conflict while pulling; a person must resolve it."
-            )  # stop
-        tree = merged_index.write_tree(repository)  # resulting snapshot
-        if tree != tip.tree.id:  # not already upstream
-            new_id = repository.create_commit(
-                None,
-                commit.author,
-                repository.default_signature,
-                commit.message,
-                tree,
-                [tip.id],
-            )  # copy
-            tip = repository[new_id]  # advance
-    try:  # may clash with local edits
-        write_log_message(
-            "DEBUG", f"Updating the working files to {str(tip.id)[:7]}"
-        )  # log the step
-        repository.checkout_tree(
-            tip, strategy=pygit2.enums.CheckoutStrategy.SAFE
-        )  # never overwrite edits
-    except pygit2.GitError as error:  # clash
-        raise FatalError(
-            f"Uncommitted changes clash with incoming ones; nothing was changed: {error}"
-        )  # stop
-    repository.head.set_target(tip.id)  # move the branch
+            )
+        tip = replay_commit(entry.commit.get_id(repository.object_format), tip)
+    update_working_files(local_id, tip)
+    repository.refs.set_if_equals(b"HEAD", local_id, tip)
     write_log_message(
-        "INFO", f"Rebased onto {upstream.shorthand}: HEAD is now {str(tip.id)[:7]}"
-    )  # report
+        "INFO", f"Rebased onto {upstream.name}: HEAD is now {tip.decode()[:7]}"
+    )
 
 
 def pull_and_push_once():  # one synchronisation attempt
-    branch, upstream = get_upstream_branch()  # branches
-    remote_name = upstream.remote_name  # remote
+    upstream = get_upstream_branch()
     write_log_message(
-        "INFO",
-        f"Synchronizing branch '{branch.branch_name}' with '{upstream.shorthand}'",
-    )  # log the step
-    git_directory = runtime_state.repository.path  # .git folder
-    status, _ = run_in_worker_process(
-        "fetch",
-        configuration.GIT_NETWORK_TIMEOUT_SECONDS,
-        fetch_remote,
-        git_directory,
-        remote_name,
-        get_ssh_settings(),
-    )  # fetch
-    if status != "ok":  # failed
-        return False  # retry later
-    rebase_onto_upstream()  # combine
-    target = runtime_state.repository.config[
-        f"branch.{branch.branch_name}.merge"
-    ]  # remote branch name
-    reference_specification = (
-        f"refs/heads/{branch.branch_name}:{target}"  # what goes where
+        "INFO", f"Synchronizing branch '{upstream.branch}' with '{upstream.name}'"
     )
-    status, _ = run_in_worker_process(
-        "push",
-        configuration.GIT_NETWORK_TIMEOUT_SECONDS,
-        push_remote,
-        git_directory,
-        remote_name,
-        reference_specification,
-        get_ssh_settings(),
-    )  # push
-    return status == "ok"  # result
+    root = runtime_state.repository.path
+    for label, function, url in (
+        ("fetch", fetch_remote, upstream.url),
+        ("push", push_remote, upstream.push_url or upstream.url),
+    ):
+        if label == "push":
+            rebase_onto_upstream()
+        status, _ = run_in_worker_process(
+            label,
+            configuration.GIT_NETWORK_TIMEOUT_SECONDS,
+            function,
+            root,
+            url,
+            get_ssh_settings(),
+            upstream.merge,
+            upstream.tracking,
+        )
+        if status != "ok":
+            return False
+    return True
 
 
 def synchronize_with_remote():  # repeat until it works
@@ -1763,16 +1792,9 @@ def run_synchronization():  # startup and main loop
     log_all_options()  # show settings
     log_environment_report()  # show details
     verify_free_disk_space()  # disk check
-    _, upstream = get_upstream_branch()  # upstream branch
-    write_log_message(
-        "DEBUG", "Checking for commits left unpushed by an earlier run"
-    )  # log the step
-    if (
-        runtime_state.repository.ahead_behind(
-            runtime_state.repository.head.target, upstream.target
-        )[0]
-        > 0
-    ):  # unpushed
+    head = runtime_state.repository.head()
+    tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
+    if count_commits(head, tracking) > 0:  # left unpushed by an earlier run
         synchronize_with_remote()  # push them
     write_log_message("INFO", "Startup complete; watching for changes")  # log the step
     runtime_state.started = runtime_state.last_push = runtime_state.last_heartbeat = (
