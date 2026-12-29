@@ -57,6 +57,7 @@ import tempfile  # temporary files and folders
 import threading  # background log readers
 import time  # clock and sleeping
 import traceback  # details of unexpected errors
+import zlib  # packs the page snapshots used by the visual check
 import urllib.parse  # splits remote URLs
 from types import SimpleNamespace  # simple object with named attributes
 
@@ -78,6 +79,7 @@ except ImportError as import_error:  # one of them is missing
 # ---------------- Options (environment variable > default) ----------------
 
 OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
+    ("CHECK_BLANK_PAGES_AT_START", "1", "boolean", "1 = list PDFs with empty pages"),
     (
         "GIT_USER_NAME",
         "Prajwal Koirala",
@@ -703,7 +705,35 @@ def stop_if_out_of_memory(message):  # running short proves nothing about the fi
         raise MemoryError(message)
 
 
-PICTURE_CHANGE_LIMIT = 40  # brightness change (0-255) that means a page looks different
+# The visual check compares how much "ink" (darkness) each small square of a page holds.
+INK_TILE = 12  # square size in pixels of the 36 dpi snapshot
+INK_MINIMUM = INK_TILE * INK_TILE * 6  # differences below this are compression noise
+INK_SHARE = 0.35  # a square may gain or lose at most this share of its ink
+
+
+def count_changed_squares(old, new):  # old and new are (width, compressed gray pixels)
+    if old[0] != new[0]:
+        return 1
+    width = old[0]
+    pixels = [zlib.decompress(old[1]), zlib.decompress(new[1])]
+    if len(pixels[0]) != len(pixels[1]):
+        return 1
+    height = len(pixels[0]) // width
+    changed = 0
+    for top in range(0, height, INK_TILE):
+        for left in range(0, width, INK_TILE):
+            ink = []
+            for data in pixels:
+                total = 0
+                for row in range(top, min(top + INK_TILE, height)):
+                    part = data[
+                        row * width + left : row * width + min(left + INK_TILE, width)
+                    ]
+                    total += 255 * len(part) - sum(part)
+                ink.append(total)
+            if abs(ink[0] - ink[1]) > max(INK_MINIMUM, INK_SHARE * max(ink)):
+                changed += 1
+    return changed
 
 
 # Records what is in a PDF: main properties, bookmarks and attachments; and for every
@@ -730,7 +760,6 @@ def take_inventory(document):  # everything a person could miss after compressio
     pages = []
     for page in document:
         look = page.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY)
-        look.shrink(3)  # average into small squares
         pictures = []
         for image in page.get_image_info():
             box = pymupdf.Rect(image["bbox"])
@@ -754,7 +783,7 @@ def take_inventory(document):  # everything a person could miss after compressio
                 "form fields": sorted(
                     str((w.field_name, w.field_value)) for w in page.widgets()
                 ),
-                "look": look.samples,
+                "look": (look.width, zlib.compress(look.samples)),
             }
         )
     return {"document": whole, "pages": pages}
@@ -922,6 +951,12 @@ def inspect_pdf_file(
             result.update(
                 verdict=3, reason=reason or "the structure had to be repaired"
             )
+            # which pages show nothing at all (every pixel white or nearly white)?
+            result["blank"] = [
+                page.number + 1
+                for page in document
+                if min(page.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY).samples) > 250
+            ]
         else:  # nothing wrong
             result["verdict"] = 0  # valid
             try:  # a failure here never marks the file as damaged
@@ -949,7 +984,7 @@ BITONAL_IMAGE_DPI = 200  # target for black-and-white scans (0 = leave them alon
 
 # Writes a smaller copy of the whole PDF: color and gray pictures above the target
 # resolution plus 10% are downsampled, very sharp black-and-white scans are reduced to
-# BITONAL_IMAGE_DPI, unused font characters are removed and the file is saved with
+# BITONAL_IMAGE_DPI, fonts are left as they are and the file is saved with
 # unused objects dropped. The source file is not changed. Known limit: a picture shared
 # by several pages can be downsampled more than once.
 def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole file
@@ -957,7 +992,7 @@ def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole fil
         threshold = dots_per_inch + dots_per_inch // 10  # 10% above the target
         write_log_message(
             "DEBUG",
-            f"Step 1/4: shrinking color and gray images sharper than {threshold} dpi down to {dots_per_inch} dpi, JPEG quality {quality}",
+            f"Step 1/3: shrinking color and gray images sharper than {threshold} dpi down to {dots_per_inch} dpi, JPEG quality {quality}",
         )
         document.rewrite_images(
             dpi_threshold=threshold,
@@ -966,7 +1001,7 @@ def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole fil
             bitonal=False,
         )  # shrink color and gray images
         write_log_message(
-            "DEBUG", "Step 2/4: shrinking very sharp black-and-white scans"
+            "DEBUG", "Step 2/3: shrinking very sharp black-and-white scans"
         )
         if BITONAL_IMAGE_DPI:  # second pass for 1-bit images only
             document.rewrite_images(
@@ -976,13 +1011,11 @@ def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole fil
                 gray=False,
                 bitonal=True,
             )  # shrink very sharp black-and-white scans
-        write_log_message(
-            "DEBUG", "Step 3/4: removing unused characters from embedded fonts"
-        )
-        document.subset_fonts()  # keep only the used characters
+        # Fonts are deliberately NOT trimmed (subset_fonts): that can leave the words
+        # in place while the letters are no longer drawn, which gives empty pages.
         write_log_message(
             "DEBUG",
-            "Step 4/4: saving a new copy without unused data, with everything deflated",
+            "Step 3/3: saving a new copy without unused data, with everything deflated",
         )
         document.save(
             output_path,
@@ -1977,11 +2010,11 @@ def compare_content(before, after, label):  # True if nothing is missing or chan
         for name in ("drawings", "links", "comments", "form fields"):
             if old[name] != new[name]:
                 found.append(f"{name} changed")
-        difference = max(
-            (abs(a - b) for a, b in zip(old["look"], new["look"])), default=0
-        )
-        if len(old["look"]) != len(new["look"]) or difference > PICTURE_CHANGE_LIMIT:
-            found.append(f"part of the page looks different (by {difference} of 255)")
+        squares = count_changed_squares(old["look"], new["look"])
+        if squares:
+            found.append(
+                f"the page looks different in {squares} place(s), for example blank text or a missing picture"
+            )
         if found:
             problems.append(f"page {number}: {'; '.join(found)}")
         else:
@@ -2162,6 +2195,14 @@ def compress_and_stage_pdf(path, position):  # process one PDF
                 runtime_state.oversized += 1
                 runtime_state.skipped_pdfs[path] = signature
                 return
+            if source.get("blank"):  # probably a broken download: keep, do not upload
+                runtime_state.skipped_pdfs[path] = signature
+                write_log_message(
+                    "WARN",
+                    f"NOT UPLOADED '{path}': it has errors and empty page(s) {source['blank'][:20]}. "
+                    "It is kept on disk; download it again",
+                )
+                return
             runtime_state.kept += 1
             runtime_state.bytes_before += original_size
             runtime_state.bytes_after += original_size
@@ -2340,6 +2381,48 @@ def log_memory_list():  # shown at every start
 
 
 # Processes ready PDFs one at a time until the batch is full by file count or size.
+# Runs in one helper process. Draws every page of every PDF in the repository and logs
+# the files that have pages with nothing visible on them. It only reports: no file is
+# changed, deleted or held back by this scan. Blank pages can be intentional.
+def scan_for_blank_pages(root):
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    checked = found = 0
+    for folder, folders, names in os.walk(root):
+        folders[:] = sorted(name for name in folders if name != ".git")
+        for name in sorted(filter(is_pdf, names)):
+            path = os.path.join(folder, name)
+            shown = os.path.relpath(path, root)
+            checked += 1
+            try:
+                with pymupdf.open(path, filetype="pdf") as document:
+                    blank = [
+                        page.number + 1
+                        for page in document
+                        if min(
+                            page.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY).samples
+                        )
+                        > 250  # every pixel is white or nearly white
+                    ]
+            except MemoryError:
+                write_log_message("WARN", f"BLANK CHECK '{shown}': not enough memory")
+                continue
+            except Exception as error:
+                write_log_message(
+                    "WARN", f"BLANK CHECK '{shown}': cannot be read: {error}"
+                )
+                continue
+            if blank:
+                found += 1
+                write_log_message(
+                    "WARN",
+                    f"BLANK PAGES '{shown}': {len(blank)} empty page(s): {blank[:20]}",
+                )
+    write_log_message(
+        "INFO",
+        f"Blank page check done: {checked} PDF(s) checked, {found} with empty pages",
+    )
+
+
 def compress_pending_pdfs():  # compress until the batch is full
     room = configuration.MAX_BATCH_SIZE - count_staged_files()  # places left
     if room <= 0:  # batch full
@@ -2413,9 +2496,9 @@ def stage_other_changed_files():  # stage everything else
 
 
 # Makes sure commits can be signed with a name and email, before any slow work starts.
-# For each of the two: GIT_USER_NAME / GIT_USER_EMAIL wins if set; otherwise the value
-# already in the Git configuration is used; otherwise the script asks for it in the
-# terminal. New values are saved in this repository's .git/config only, so the global
+# For each of the two: a GIT_USER_NAME / GIT_USER_EMAIL environment variable wins;
+# otherwise the value already in the Git configuration; otherwise the built-in default;
+# and if that is empty, the script asks in the terminal. New values are saved in this repository's .git/config only, so the global
 # Git settings stay as they are. Without a terminal (for example as a service) there
 # is nobody to ask, so the script stops and names the variable to set.
 def ensure_identity():
@@ -2424,9 +2507,11 @@ def ensure_identity():
         ("email", "GIT_USER_EMAIL", "Your email for Git commits: "),
     ):
         value = getattr(configuration, variable).strip()
+        # A variable you set wins. The built-in default is used only when Git has
+        # no value of its own, so nobody's existing identity is replaced by it.
+        if variable not in os.environ and get_config_value((b"user",), key.encode()):
+            continue
         if not value:
-            if get_config_value((b"user",), key.encode()):
-                continue  # Git already knows it
             if not sys.stdin.isatty():
                 raise FatalError(
                     f"Git has no user.{key}. Set {variable} and run again."
@@ -2700,6 +2785,16 @@ def run_synchronization():  # startup and main loop
     log_environment_report()  # show details
     verify_free_disk_space()  # disk check
     log_memory_list()  # PDFs an earlier run could not handle
+    if configuration.CHECK_BLANK_PAGES_AT_START:
+        write_log_message(
+            "INFO", "Checking all PDFs for empty pages (may take a while)"
+        )
+        run_in_worker_process(
+            "blank page check",
+            configuration.PDF_TIMEOUT_SECONDS,
+            scan_for_blank_pages,
+            os.getcwd(),
+        )
     head = runtime_state.repository.head()
     tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
     if count_commits(head, tracking) > 0:  # left unpushed by an earlier run
