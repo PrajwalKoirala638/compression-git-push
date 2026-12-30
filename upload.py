@@ -148,7 +148,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     ),  # size limit
     (
         "MAX_SECONDS_BETWEEN_PUSHES",
-        "43200",
+        "3600",
         "positive",
         "Force a push after this many seconds",
     ),  # time limit
