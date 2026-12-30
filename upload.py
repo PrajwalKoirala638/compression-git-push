@@ -108,7 +108,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "PDF_WORKERS",
         "auto",
         "text",
-        "PDFs compressed at the same time (auto = by CPU cores and free memory)",
+        "PDFs compressed at the same time (auto = by CPU cores, CPU load and free memory)",
     ),
     (
         "PING_INTERVAL_SECONDS",
@@ -562,6 +562,26 @@ def get_free_container_megabytes():  # room left under a container limit, or Non
     return max(limit - used, 0) // (1024 * 1024)
 
 
+# Chooses how many workers to run from this computer's state right now: CPU cores this
+# process may use, cores already busy, and free memory (also under a container limit).
+def decide_worker_count(job, megabytes_per_worker):
+    cores = len(os.sched_getaffinity(0))
+    percent = psutil.cpu_percent(interval=1)  # load over one second
+    idle = max(1, cores - int(cores * percent / 100))
+    free = get_available_memory_megabytes()  # 0 = unknown
+    container = get_free_container_megabytes()
+    if container is not None:
+        free = min(free, container) if free else container
+    fits = free // megabytes_per_worker if free or container is not None else 1
+    workers = max(1, min(idle, fits, 8))
+    write_log_message(
+        "INFO",
+        f"Workers for {job}: {workers}. CPU cores {cores}, {percent:.0f}% busy, "
+        f"{idle} free; memory {free} MB, enough for {fits} at {megabytes_per_worker} MB each",
+    )
+    return workers
+
+
 # Decides how much extra memory one PDF job may use. A number in PDF_MEMORY_LIMIT_MB is
 # used as given (0 means no limit). "auto" takes 75% of the free memory, or of the room
 # left in the container if that is smaller. Returns 0 (no limit) if free memory is
@@ -671,9 +691,8 @@ def apply_options():  # load and check all settings
         if value == "auto" and name == "REPOSITORY_DIRECTORY":  # not chosen
             value = os.getcwd()  # use the current folder
         if name == "PDF_WORKERS":
-            if value == "auto":  # about 1.5 GB of free memory per worker, at most 8
-                free = get_available_memory_megabytes()
-                value = str(max(1, min(len(os.sched_getaffinity(0)), free // 1536, 8)))
+            if value == "auto":  # from CPU load and free memory, at most 8
+                value = str(decide_worker_count("compression", 1024))
             if not re.fullmatch(r"[1-9][0-9]*", value):
                 report_option_error(
                     f"invalid value '{value}' for {name}: expected auto or 1 or more"
@@ -2623,46 +2642,114 @@ def log_memory_list():  # shown at every start
     write_log_message("INFO", "===== END OF LIST =====")
 
 
-# Runs in one helper process. Draws every page of every PDF in the repository and logs
-# the files that have pages with nothing visible on them. It only reports: no file is
-# changed, deleted or held back by this scan. Blank pages can be intentional.
-def scan_for_blank_pages(root):
+# Prepares one scan worker: Ctrl+C is left to the main process.
+def start_blank_worker():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sys.stdout.reconfigure(errors="backslashreplace")
     pymupdf.TOOLS.mupdf_display_errors(False)
-    checked = found = 0
+
+
+# Draws every page of one PDF. Returns (path, empty page numbers, error text).
+def find_blank_pages(path):
+    try:
+        with pymupdf.open(path, filetype="pdf") as document:
+            blank = [
+                page.number + 1
+                for page in document
+                if min(page.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY).samples)
+                > 250  # every pixel is white or nearly white
+            ]
+        return path, blank, ""
+    except MemoryError:
+        return path, None, "not enough memory"
+    except Exception as error:
+        return path, None, f"cannot be read: {error}"
+    finally:
+        pymupdf.TOOLS.store_shrink(100)  # free the library's cache
+
+
+# Checks all PDFs for empty pages, several at once. Results are saved in .git, so
+# later starts only look at new or changed files. It only reports.
+def scan_for_blank_pages(root):
+    cache_path = os.path.join(
+        runtime_state.repository.controldir(), "auto-sync-blank.json"
+    )
+    try:
+        with open(cache_path) as cache_file:
+            old = json.load(cache_file)
+    except (OSError, ValueError):
+        old = {}
+    cache, pending, signatures = {}, [], {}
+    found = 0
+
+    def report(path, blank):
+        write_log_message(
+            "WARN",
+            f"BLANK PAGES '{os.path.relpath(path, root)}': {len(blank)} empty page(s): {blank[:20]}",
+        )
+
     for folder, folders, names in os.walk(root):
         folders[:] = sorted(name for name in folders if name != ".git")
         for name in sorted(filter(is_pdf, names)):
             path = os.path.join(folder, name)
-            shown = os.path.relpath(path, root)
-            checked += 1
-            write_log_message("DEBUG", f"BLANK CHECK '{shown}': looking at every page")
-            try:
-                with pymupdf.open(path, filetype="pdf") as document:
-                    blank = [
-                        page.number + 1
-                        for page in document
-                        if min(
-                            page.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY).samples
-                        )
-                        > 250  # every pixel is white or nearly white
-                    ]
-            except MemoryError:
-                write_log_message("WARN", f"BLANK CHECK '{shown}': not enough memory")
+            signature = get_file_signature(path)
+            if signature is None:
                 continue
-            except Exception as error:
-                write_log_message(
-                    "WARN", f"BLANK CHECK '{shown}': cannot be read: {error}"
-                )
-                continue
-            if blank:
-                found += 1
-                write_log_message(
-                    "WARN",
-                    f"BLANK PAGES '{shown}': {len(blank)} empty page(s): {blank[:20]}",
-                )
+            signatures[path] = list(signature)
+            entry = old.get(os.path.relpath(path, root))
+            if entry and entry[0] == list(signature):  # unchanged since last check
+                cache[os.path.relpath(path, root)] = entry
+                if entry[1]:
+                    found += 1
+                    report(path, entry[1])
+            else:
+                pending.append(path)
+
+    def save():
+        try:
+            with open(cache_path + ".new", "w") as cache_file:
+                json.dump(cache, cache_file)
+            os.replace(cache_path + ".new", cache_path)
+        except OSError as error:
+            write_log_message("WARN", f"Cannot save the blank page results: {error}")
+
     write_log_message(
         "INFO",
-        f"Blank page check done: {checked} PDF(s) checked, {found} with empty pages",
+        f"Blank page check: {len(pending)} PDF(s) to look at, {len(cache)} already known",
+    )
+    if pending:
+        workers = min(decide_worker_count("blank page check", 512), len(pending))
+        # largest first, so one big file does not run alone at the end
+        pending.sort(key=lambda path: signatures[path][1], reverse=True)
+        context = multiprocessing.get_context("spawn")
+        with context.Pool(workers, start_blank_worker, maxtasksperchild=20) as pool:
+            results = pool.imap_unordered(find_blank_pages, pending)
+            try:
+                for done in range(1, len(pending) + 1):
+                    path, blank, error = results.next(timeout=1800)
+                    shown = os.path.relpath(path, root)
+                    write_log_message(
+                        "INFO", f"BLANK CHECK {done}/{len(pending)} done: '{shown}'"
+                    )
+                    if blank is None:
+                        write_log_message("WARN", f"BLANK CHECK '{shown}': {error}")
+                        continue
+                    cache[shown] = [signatures[path], blank]
+                    if blank:
+                        found += 1
+                        report(path, blank)
+                    if done % 10 == 0:
+                        save()
+            except multiprocessing.TimeoutError:
+                write_log_message(
+                    "WARN",
+                    "Blank page check: no result for 30 minutes; skipping the rest",
+                )
+            finally:
+                save()  # keeps progress, also after Ctrl+C
+    write_log_message(
+        "INFO",
+        f"Blank page check done: {len(signatures)} PDF(s), {found} with empty pages",
     )
 
 
@@ -3194,12 +3281,7 @@ def run_synchronization():  # startup and main loop
         write_log_message(
             "INFO", "Checking all PDFs for empty pages (may take a while)"
         )
-        run_in_worker_process(
-            "blank page check",
-            configuration.PDF_TIMEOUT_SECONDS,
-            scan_for_blank_pages,
-            os.getcwd(),
-        )
+        scan_for_blank_pages(os.getcwd())
     check_internet()
     write_log_message(
         "INFO",
