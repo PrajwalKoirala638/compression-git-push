@@ -164,7 +164,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     ),  # folder to watch
     (
         "CHECK_INTERVAL_SECONDS",
-        "5",
+        "30",
         "positive",
         "Seconds to sleep between repository checks",
     ),  # loop pause
