@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Auto Git Sync (exits on any error; network errors are retried).
 #
-# 1. Compresses each new or modified PDF (smallest first) with PyMuPDF, then stages it.
+# 1. Compresses each new or changed PDF, smallest first, with PyMuPDF, then stages it.
+#    Unchanged PDFs are ignored.
 # 2. Uses the Git index as the "already compressed" marker.
 # 3. Stages all other files as they are. Ignore patterns belong in .gitignore.
 # 4. Pushes at 100 files, about 1 GB, or 12 hours, whichever comes first.
@@ -25,10 +26,11 @@
 #     compressed and committed; they are pushed when the connection is back.
 # 10. PDF jobs have a memory limit (PDF_MEMORY_LIMIT_MB). PDFs that need more are kept,
 #     not uploaded, and listed at every start (saved in .git/auto-sync-memory.json).
-# Linux only.
+# Linux, macOS and Windows. On macOS and Windows there is no memory limit for PDF jobs, and a PDF that fails
+# to compress is never deleted.
 #
 # Works with SHA-1 and SHA-256 repositories (local and remote must use the same one).
-# Run: python3 upload.py   (no arguments; change settings with environment variables)
+# Run: python3 upload.py (Windows: py upload.py)   (no arguments; change settings with environment variables)
 # Install: pip install pymupdf psutil paramiko dulwich
 # (tested with dulwich 1.2.22; other versions may break the SHA-256 support)
 # No external programs are run.
@@ -50,12 +52,11 @@ import json  # saved list of PDFs that need more memory
 import logging  # messages from the libraries
 import hashlib  # text fingerprints
 import multiprocessing  # worker processes with time limits
+import getpass  # user name lookup
 import os  # files, paths and environment variables
 import platform  # operating system details
-import pwd  # user name lookup
 import re  # regular expressions
 import reprlib  # shortened values for the log
-import resource  # memory limit for PDF helper processes
 import shutil  # file copying, moving and disk usage
 import signal  # handling of stop signals
 import socket  # single-instance lock
@@ -67,6 +68,28 @@ import traceback  # details of unexpected errors
 import zlib  # packs the page snapshots used by the visual check
 import urllib.parse  # splits remote URLs
 from types import SimpleNamespace  # simple object with named attributes
+
+if sys.platform == "win32":
+    import ctypes  # Windows system calls
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+else:
+    import fcntl  # file locks
+    import resource  # memory limit for PDF helper processes
 
 try:  # these packages are not part of Python
     import psutil  # finds files that other processes have open
@@ -90,7 +113,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "CHECK_BLANK_PAGES_AT_START",
         "true",
         "boolean",
-        "true = list PDFs with empty pages",
+        "true = list new or changed PDFs with empty pages",
     ),
     (
         "GIT_USER_NAME",
@@ -263,6 +286,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     ),  # extra logs
 )  # end of the option table
 
+IS_LINUX = sys.platform.startswith("linux")  # some features exist only there
 TESTED_DULWICH_VERSION = "1.2.22"  # the SHA-256 fixes rely on its internals
 LEVEL_NUMBERS = {
     "DEBUG": 1,
@@ -531,18 +555,20 @@ def get_available_megabytes(path):  # free disk space
     return shutil.disk_usage(path).free // (1024 * 1024)  # bytes to megabytes
 
 
-# Reads MemAvailable from /proc/meminfo, which is the kernel's estimate of the memory
-# that can be used without swapping. Returns 0 when it cannot be read, meaning
-# "unknown".
+# Returns the memory that can be used without swapping, or 0 when it cannot be read,
+# meaning "unknown".
 def get_available_memory_megabytes():  # usable memory, 0 = unknown
-    try:  # the file exists only on Linux
-        with open("/proc/meminfo") as memory_file:  # kernel memory report
-            for line in memory_file:  # read line by line
-                if line.startswith("MemAvailable:"):  # the wanted figure
-                    return int(line.split()[1]) // 1024  # kilobytes to megabytes
-    except OSError:  # the file cannot be read
-        pass  # fall through to unknown
-    return 0  # unknown
+    try:
+        return psutil.virtual_memory().available // (1024 * 1024)
+    except (OSError, psutil.Error):
+        return 0
+
+
+# Number of CPU cores this process may use.
+def get_cpu_count():
+    if hasattr(os, "sched_getaffinity"):  # Linux
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
 
 
 # Looks for a cgroup v2 memory limit on the process's own group (containers and systemd
@@ -565,7 +591,7 @@ def get_free_container_megabytes():  # room left under a container limit, or Non
 # Chooses how many workers to run from this computer's state right now: CPU cores this
 # process may use, cores already busy, and free memory (also under a container limit).
 def decide_worker_count(job, megabytes_per_worker):
-    cores = len(os.sched_getaffinity(0))
+    cores = get_cpu_count()
     percent = psutil.cpu_percent(interval=1)  # load over one second
     idle = max(1, cores - int(cores * percent / 100))
     free = get_available_memory_megabytes()  # 0 = unknown
@@ -587,6 +613,8 @@ def decide_worker_count(job, megabytes_per_worker):
 # left in the container if that is smaller. Returns 0 (no limit) if free memory is
 # unknown.
 def get_memory_budget_megabytes():  # memory one PDF job may use, 0 = no limit
+    if not IS_LINUX:  # the limit cannot be enforced elsewhere
+        return 0
     if configuration.PDF_MEMORY_LIMIT_MB != "auto":
         return int(configuration.PDF_MEMORY_LIMIT_MB)
     free = get_available_memory_megabytes()  # 0 = unknown
@@ -604,7 +632,7 @@ def get_memory_budget_megabytes():  # memory one PDF job may use, 0 = no limit
 # plus the given budget, so allocations beyond it fail in this process only. The main
 # script and the network jobs are never limited.
 def limit_memory(megabytes):  # applies to this helper process only
-    if not megabytes:
+    if sys.platform == "win32" or not megabytes:
         return
     with open("/proc/self/statm") as size_file:  # address space already in use
         used = int(size_file.read().split()[0]) * resource.getpagesize()
@@ -635,7 +663,13 @@ def get_file_signature(path):  # (modification time, size), or None
 # permission, are passed on to the caller.
 def remove_file(path):  # delete a file if it exists
     try:  # try to delete
-        os.remove(path)  # remove the file
+        try:
+            os.remove(path)  # remove the file
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            os.chmod(path, 0o600)  # Windows refuses to delete read-only files
+            os.remove(path)
     except FileNotFoundError:  # already gone
         pass  # nothing to do
 
@@ -1349,7 +1383,7 @@ def run_in_worker_process(
         else:  # an answer or a closed pipe
             try:  # reading may fail
                 status, value = receiver.recv()  # read the answer
-            except EOFError:  # the pipe closed without one
+            except (EOFError, OSError):  # the pipe closed without one
                 status, value = "killed", "the worker process died"  # record the crash
     finally:  # in every case
         worker.join(5)  # give it time to end
@@ -1565,12 +1599,30 @@ def find_repository_root(directory):  # folder holding .git, or "" if none
 def acquire_single_instance_lock():  # one process per repository, no lock file
     found = find_repository_root(configuration.REPOSITORY_DIRECTORY)
     target = found or configuration.REPOSITORY_DIRECTORY  # .git folder if present
-    checksum = calculate_checksum(os.fsencode(os.path.realpath(target)))
+    checksum = calculate_checksum(
+        os.fsencode(os.path.normcase(os.path.realpath(target)))
+    )
     name = f"\0auto-sync-{checksum}"  # leading NUL: Linux abstract socket, not a file
     write_log_message(
         "DEBUG",
         "Making sure no other copy of this script is already running on this repository",
     )
+    if sys.platform == "win32":  # a named mutex, freed automatically when we exit
+        runtime_state.lock_socket = kernel32.CreateMutexW(
+            None, False, f"auto-sync-{checksum}"
+        )
+        if not runtime_state.lock_socket or ctypes.get_last_error() == 183:
+            raise FatalError("Cannot lock; another instance is probably running.")
+        return
+    if not IS_LINUX:  # macOS: lock the folder itself, no file is created
+        runtime_state.lock_socket = os.open(target, os.O_RDONLY)
+        try:
+            fcntl.flock(runtime_state.lock_socket, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise FatalError(
+                f"Cannot lock; another instance is probably running: {error}"
+            )
+        return
     runtime_state.lock_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:  # the kernel lets only one process bind a name
         runtime_state.lock_socket.bind(name)  # freed automatically when we exit
@@ -1753,9 +1805,9 @@ def log_environment_report():  # details for troubleshooting
             f"If SHA-256 push or fetch fails, run: pip install dulwich=={TESTED_DULWICH_VERSION}",
         )
     try:  # the user may have no name
-        user_name = pwd.getpwuid(os.getuid()).pw_name  # look it up
-    except KeyError:  # unknown user
-        user_name = str(os.getuid())  # use the number
+        user_name = getpass.getuser()
+    except (KeyError, OSError):
+        user_name = "unknown"
     write_log_message(
         "INFO",
         f"This script is process {os.getpid()}, run by user {user_name} on host {platform.node() or 'unknown'}",
@@ -1770,7 +1822,7 @@ def log_environment_report():  # details for troubleshooting
     )  # packages
     write_log_message(
         "INFO",
-        f"Computer: {len(os.sched_getaffinity(0))} CPU core(s) usable, {get_available_memory_megabytes()} MB memory available",
+        f"Computer: {get_cpu_count()} CPU core(s) usable, {get_available_memory_megabytes()} MB memory available",
     )  # hardware
     write_log_message(
         "INFO",
@@ -1794,9 +1846,11 @@ STAGED_ANY = STAGED_PRESENT | STAGED_DELETED
 def get_paths_with_status(flags):  # paths matching the flags
     result = porcelain.status(runtime_state.repository.path, untracked_files="all")
     found = {}
+    # untracked paths come with "\\" on Windows; Git itself always uses "/"
+    untracked = [os.fsdecode(p).replace(os.sep, "/") for p in result.untracked]
     for name in [os.fsdecode(path) for path in result.unstaged]:
         found[name] = WORKTREE_CHANGED if os.path.lexists(name) else WORKTREE_DELETED
-    for name in map(os.fsdecode, result.untracked):
+    for name in untracked:
         found[name] = found.get(name, 0) | WORKTREE_CHANGED
     for kind, paths in result.staged.items():
         bit = STAGED_DELETED if kind == "delete" else STAGED_PRESENT
@@ -1807,6 +1861,13 @@ def get_paths_with_status(flags):  # paths matching the flags
         for path, status in found.items()
         if status & flags and (os.path.islink(path) or not os.path.isdir(path))
     ]
+
+
+# PDFs that are new, or whose content differs from what Git has. Unchanged ones are
+# ignored.
+@with_git_lock
+def get_changed_pdfs():
+    return [path for path in get_paths_with_status(WORKTREE_CHANGED) if is_pdf(path)]
 
 
 # True when the path is in the Git index.
@@ -1885,6 +1946,14 @@ def exclude_oversized_file(path):  # GitHub would refuse it
 # Looks through the running processes for one that has this file open. Processes this
 # user may not inspect are skipped, so it cannot see everything.
 def is_open_elsewhere(path):  # is another process using the file?
+    if sys.platform == "win32":  # ask to open it without sharing it with anyone
+        handle = kernel32.CreateFileW(
+            os.path.abspath(path), 0x80000000, 0, None, 3, 0x80, None
+        )
+        if handle == wintypes.HANDLE(-1).value:
+            return ctypes.get_last_error() == 32  # sharing violation
+        kernel32.CloseHandle(handle)
+        return False
     target = os.path.realpath(path)  # full real path
     for process in psutil.process_iter():  # every process
         try:  # some cannot be inspected
@@ -1934,9 +2003,7 @@ def is_pdf_finished_downloading(path):  # complete and unused?
 def list_pdfs_to_compress(limit, exclude=()):  # ready PDFs, smallest first
     candidates = []  # possible files
     current_time = get_current_time()  # now
-    for path in filter(
-        is_pdf, get_paths_with_status(WORKTREE_CHANGED)
-    ):  # new or changed PDFs
+    for path in get_changed_pdfs():  # unchanged PDFs are ignored
         if path in exclude:  # a worker has it
             continue
         signature = get_file_signature(path)  # time and size
@@ -2309,7 +2376,12 @@ def compress_with_retries(source_path, output_path, source, label):  # 0, 1, 2 o
 
 # Waits until a file or folder is really written to the disk.
 def flush_to_disk(path):
-    handle = os.open(path, os.O_RDONLY)
+    if sys.platform == "win32":
+        if os.path.isdir(path):
+            return  # Windows cannot flush a folder
+        handle = os.open(path, os.O_RDWR)  # flushing needs write access
+    else:
+        handle = os.open(path, os.O_RDONLY)
     try:
         os.fsync(handle)
     finally:
@@ -2342,7 +2414,8 @@ def replace_original_atomically(
             f"Copying the compressed PDF to {staging_path} and comparing it byte by byte before using it",
         )
         shutil.copyfile(compressed_path, staging_path)  # copy the content
-        shutil.copymode(target_path, staging_path)  # copy the permissions
+        if sys.platform != "win32":  # a read-only copy could not be flushed there
+            shutil.copymode(target_path, staging_path)  # copy the permissions
         if not filecmp.cmp(compressed_path, staging_path, shallow=False):
             write_log_message(
                 "WARN",
@@ -2359,7 +2432,10 @@ def replace_original_atomically(
             "DEBUG", f"Replacing {target_path} with the checked, smaller copy"
         )
         flush_to_disk(staging_path)  # the data must be on disk before the rename
-        shutil.move(staging_path, target_path)  # rename over the original
+        if os.stat(staging_path).st_dev == os.lstat(target_path).st_dev:
+            os.replace(staging_path, target_path)  # rename over the original
+        else:  # another disk: not a single step (warned above)
+            shutil.move(staging_path, target_path)
         flush_to_disk(os.path.dirname(target_path) or ".")  # and so must the rename
         return True  # replaced
     except OSError as error:  # file system failure
@@ -2483,10 +2559,10 @@ def process_pdf_in_folder(path, position, job_directory):
                 f"'{path}' changed while being processed; it will be handled again later",
             )
             return
-        if result == 1 and get_memory_budget_megabytes():
+        if result == 1 and (get_memory_budget_megabytes() or not IS_LINUX):
             write_log_message(
                 "WARN",
-                f"'{path}': a memory limit is active, so the failure may be caused by it. The file is NOT deleted",
+                f"'{path}': the failure may be caused by a lack of memory. The file is NOT deleted",
             )
             result = 2
         if result == 1:  # bad on every attempt
@@ -2668,8 +2744,8 @@ def find_blank_pages(path):
         pymupdf.TOOLS.store_shrink(100)  # free the library's cache
 
 
-# Checks all PDFs for empty pages, several at once. Results are saved in .git, so
-# later starts only look at new or changed files. It only reports.
+# Checks new and changed PDFs for empty pages, several at once. Results are saved in .git, so
+# later starts skip unchanged files. It only reports.
 def scan_for_blank_pages(root):
     cache_path = os.path.join(
         runtime_state.repository.controldir(), "auto-sync-blank.json"
@@ -2688,22 +2764,20 @@ def scan_for_blank_pages(root):
             f"BLANK PAGES '{os.path.relpath(path, root)}': {len(blank)} empty page(s): {blank[:20]}",
         )
 
-    for folder, folders, names in os.walk(root):
-        folders[:] = sorted(name for name in folders if name != ".git")
-        for name in sorted(filter(is_pdf, names)):
-            path = os.path.join(folder, name)
-            signature = get_file_signature(path)
-            if signature is None:
-                continue
-            signatures[path] = list(signature)
-            entry = old.get(os.path.relpath(path, root))
-            if entry and entry[0] == list(signature):  # unchanged since last check
-                cache[os.path.relpath(path, root)] = entry
-                if entry[1]:
-                    found += 1
-                    report(path, entry[1])
-            else:
-                pending.append(path)
+    for name in sorted(get_changed_pdfs()):  # unchanged PDFs are not checked
+        path = os.path.join(root, name)
+        signature = get_file_signature(path)
+        if signature is None:
+            continue
+        signatures[path] = list(signature)
+        entry = old.get(name)
+        if entry and entry[0] == list(signature):  # unchanged since last check
+            cache[name] = entry
+            if entry[1]:
+                found += 1
+                report(path, entry[1])
+        else:
+            pending.append(path)
 
     def save():
         try:
@@ -2726,7 +2800,14 @@ def scan_for_blank_pages(root):
             results = pool.imap_unordered(find_blank_pages, pending)
             try:
                 for done in range(1, len(pending) + 1):
-                    path, blank, error = results.next(timeout=1800)
+                    deadline = time.monotonic() + 1800
+                    while True:  # short waits, so Ctrl+C also works on Windows
+                        try:
+                            path, blank, error = results.next(timeout=1)
+                            break
+                        except multiprocessing.TimeoutError:
+                            if time.monotonic() > deadline:
+                                raise
                     shown = os.path.relpath(path, root)
                     write_log_message(
                         "INFO", f"BLANK CHECK {done}/{len(pending)} done: '{shown}'"
@@ -3278,9 +3359,7 @@ def run_synchronization():  # startup and main loop
     verify_free_disk_space()  # disk check
     log_memory_list()  # PDFs an earlier run could not handle
     if configuration.CHECK_BLANK_PAGES_AT_START:
-        write_log_message(
-            "INFO", "Checking all PDFs for empty pages (may take a while)"
-        )
+        write_log_message("INFO", "Checking new and changed PDFs for empty pages")
         scan_for_blank_pages(os.getcwd())
     check_internet()
     write_log_message(
