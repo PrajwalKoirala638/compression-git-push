@@ -29,6 +29,17 @@
 # Linux, macOS and Windows. On macOS and Windows there is no memory limit for PDF jobs, and a PDF that fails
 # to compress is never deleted.
 #
+# Files the script uses or changes:
+#   your PDFs                 read; replaced by a smaller copy; damaged ones may be deleted
+#   other files               read and staged as they are
+#   .git/auto-sync-tmp/       scratch copies (input.pdf, output.pdf), removed afterwards
+#   .git/auto-sync-memory.json  PDFs that needed more memory
+#   .git/auto-sync-blank.json   saved results of the empty-page check
+#   .git/index, objects, refs   Git's records of staged files, commits and branches
+#   .git/config               your name, email and the SSH address of the remote
+#   .git/info/exclude         ignore rules for files too large to upload
+#   ~/.ssh                    keys and known_hosts, read only
+#
 # Works with SHA-1 and SHA-256 repositories (local and remote must use the same one).
 # Run: python3 upload.py (Windows: py upload.py)   (no arguments; change settings with environment variables)
 # Install: pip install pymupdf psutil paramiko dulwich
@@ -323,6 +334,10 @@ runtime_state = SimpleNamespace(  # values that change while the script runs
     pushes=0,  # successful pushes
     files_pushed=0,  # files uploaded
     bytes_pushed=0,  # bytes uploaded
+    status_message=None,  # last "where things stand" message
+    status_logged=0,  # when it was last printed
+    progress_logged=0,  # when the last progress report was printed
+    finished=0,  # PDF jobs finished in this run
 )  # end of the runtime state
 
 
@@ -335,6 +350,9 @@ thread_local = threading.local()  # per PDF job: memory failure and solo mode
 
 # Runs the decorated function while holding git_lock, because the Dulwich repository
 # must not be used by two threads at once.
+# What it does and why: Only one thread at a time may use the Git repository, so
+#   others wait their turn here.
+# Files used or changed: none directly.
 def with_git_lock(function):
     def locked(*arguments, **keywords):
         asked = time.monotonic()
@@ -366,6 +384,363 @@ class StopSignal(BaseException):  # raised on Ctrl+C or termination
 
 # ---------------- Logging ----------------
 
+# Plain-language explanation added to every log message, by the function writing it.
+EXPLANATIONS = {
+    "with_git_lock": (
+        "Only one thread at a time may use the Git repository, so others wait their turn here",
+        "none directly",
+    ),
+    "log_function_call": (
+        "Records when each function starts and ends, the values it received and how long it took, for troubleshooting",
+        "none",
+    ),
+    "log_system_event": (
+        "Reports file and network actions made by Python code, including inside libraries",
+        "none itself; it only reports",
+    ),
+    "log_server_progress": (
+        "Passes on the progress text sent by the Git server during a download or upload",
+        "none",
+    ),
+    "write_decision_message": (
+        "Explains why a file was accepted for this batch, postponed or skipped",
+        "none",
+    ),
+    "log_step": (
+        "Tells you which stage one PDF has reached, so a long wait can be understood",
+        "the PDF named in the message",
+    ),
+    "log_progress": ("Summarises finished, running and queued PDF jobs", "none"),
+    "decide_worker_count": (
+        "Chooses how many jobs run at once, from CPU cores, current CPU load and free memory; more workers are faster but need more memory",
+        "reads system figures only",
+    ),
+    "apply_options": (
+        "Loads each setting from an environment variable or its default and rejects invalid values before any work begins",
+        "none",
+    ),
+    "log_all_options": (
+        "Lists every setting in use, so you can see why the script behaves as it does",
+        "none",
+    ),
+    "fetch_remote": (
+        "Downloads new commits from the remote branch without touching your working files",
+        "writes Git objects and the tracking reference inside .git",
+    ),
+    "push_remote": (
+        "Uploads one commit to the remote repository over SSH",
+        "reads Git objects in .git and your SSH keys; updates the tracking reference",
+    ),
+    "inspect_pdf_file": (
+        "Checks that a PDF opens, every page parses and stored data decodes, so damaged files are not uploaded",
+        "reads a private copy or the compressed copy; changes nothing",
+    ),
+    "compress_pdf": (
+        "Makes a smaller copy by downsampling sharp pictures and removing unused data",
+        "reads input.pdf and writes output.pdf in .git/auto-sync-tmp; your original is not touched",
+    ),
+    "execute_in_worker": (
+        "Runs one job in a separate process, so a crash or hang cannot stop the main script",
+        "whatever that job uses",
+    ),
+    "wait_for_answer": (
+        "Waits for a helper process and reports that it is still working",
+        "none",
+    ),
+    "run_in_worker_process": (
+        "Starts a helper process, enforces its time limit and collects the result",
+        "whatever that job uses",
+    ),
+    "wait_before_retry": (
+        "Pauses after a failure, so a temporary problem has time to clear",
+        "none",
+    ),
+    "follow_log_file": (
+        "Copies new lines of another program's log into this output",
+        "reads the files named in EXTRA_LOG_FILES",
+    ),
+    "start_following_extra_logs": (
+        "Starts a reader for each extra log file you listed",
+        "reads the files named in EXTRA_LOG_FILES",
+    ),
+    "log_statistics": (
+        "Totals what has been compressed, kept, deleted and uploaded since the script started",
+        "none",
+    ),
+    "log_heartbeat_if_due": (
+        "A regular sign that the script is alive, with batch size and free disk space",
+        "reads disk usage only",
+    ),
+    "acquire_single_instance_lock": (
+        "Stops a second copy of the script from working on the same repository at the same time",
+        "creates no file (on macOS it locks the repository folder)",
+    ),
+    "enter_repository_root": (
+        "Finds the repository and refuses to start if it is in an unsafe state, such as an unresolved conflict",
+        "reads .git and .gitattributes",
+    ),
+    "prepare_temporary_directory": (
+        "Creates a clean scratch folder and removes leftovers from an earlier run",
+        "deletes and recreates .git/auto-sync-tmp",
+    ),
+    "convert_remote_to_ssh": (
+        "Rewrites a web address for the remote into SSH form, because only SSH is supported",
+        "may change .git/config",
+    ),
+    "verify_remote_access": (
+        "Checks the remote address and SSH key path before real work starts",
+        "reads .git/config; may change it",
+    ),
+    "verify_free_disk_space": (
+        "Stops the script before a full disk can damage files",
+        "reads disk usage only",
+    ),
+    "log_environment_report": (
+        "Records versions, hardware and repository state for troubleshooting",
+        "reads the repository; changes nothing",
+    ),
+    "stage_paths": (
+        "Marks files to go into the next commit, like git add",
+        "changes .git/index and adds Git objects",
+    ),
+    "add_local_ignore_rule": (
+        "Makes Git ignore a path on this computer only",
+        "changes .git/info/exclude; your .gitignore is untouched",
+    ),
+    "exclude_oversized_file": (
+        "Keeps a file that is too large for GitHub out of the upload",
+        "the file stays on disk; .git/info/exclude gets a rule",
+    ),
+    "is_pdf_finished_downloading": (
+        "Makes sure a PDF is complete and not in use before it is handled",
+        "looks at the PDF and any matching .part file",
+    ),
+    "list_pdfs_to_compress": (
+        "Picks new or changed PDFs that are ready, smallest first",
+        "reads file sizes and times",
+    ),
+    "list_other_changed_files": (
+        "Picks non-PDF changes and deletions that fit in this batch",
+        "reads file sizes and times",
+    ),
+    "validate_source_pdf": (
+        "Reports whether a PDF is good, damaged, flawed or could not be checked",
+        "reads the copy being checked",
+    ),
+    "handle_invalid_pdf": (
+        "Decides what happens to a PDF that failed its check: keep and skip it, or delete it if proven damaged",
+        "MAY DELETE the damaged PDF from disk when DELETE_INVALID_PDFS is true",
+    ),
+    "compare_page_text": (
+        "Confirms that no page lost or changed text during compression",
+        "uses results already read",
+    ),
+    "log_page_sizes": (
+        "Shows where space was saved, page by page",
+        "uses results already read",
+    ),
+    "log_inventory": (
+        "Lists what was found inside a PDF before compression",
+        "uses results already read",
+    ),
+    "compare_content": (
+        "Confirms words, pictures, links, forms, bookmarks and appearance still match",
+        "uses results already read",
+    ),
+    "compress_with_retries": (
+        "Tries compression several times and accepts only a copy that passes every check",
+        "writes and removes output.pdf in .git/auto-sync-tmp",
+    ),
+    "replace_original_atomically": (
+        "Swaps your original PDF for the checked smaller copy",
+        "REPLACES the original PDF through a temporary file in .git/auto-sync-tmp",
+    ),
+    "test_compressor": (
+        "Tries a blank PDF to see whether the library itself is broken before blaming your file",
+        "creates and removes temporary files",
+    ),
+    "process_pdf_in_folder": (
+        "Takes one PDF through checking, compression, verification and staging",
+        "reads your PDF; may replace or delete it; stages it in .git/index",
+    ),
+    "load_memory_list": (
+        "Reads which PDFs earlier needed more memory",
+        "reads .git/auto-sync-memory.json",
+    ),
+    "save_memory_list": (
+        "Saves which PDFs need more memory, for the next run",
+        "writes .git/auto-sync-memory.json",
+    ),
+    "update_memory_list": (
+        "Adds or removes a PDF from the needs-more-memory list",
+        "reads and writes .git/auto-sync-memory.json",
+    ),
+    "log_memory_list": (
+        "Shows PDFs still waiting for more memory",
+        "reads and may rewrite .git/auto-sync-memory.json",
+    ),
+    "scan_for_blank_pages": (
+        "Draws every page of new or changed PDFs and reports empty ones; it only reports",
+        "reads those PDFs; writes .git/auto-sync-blank.json",
+    ),
+    "is_batch_ready": (
+        "Decides whether the file count, size or time limit means it is time to commit",
+        "none",
+    ),
+    "stage_other_changed_files": (
+        "Stages non-PDF changes and deletions as they are",
+        "changes .git/index",
+    ),
+    "ensure_identity": (
+        "Makes sure commits have an author name and email",
+        "may change .git/config",
+    ),
+    "commit_staged_batch": (
+        "Records all staged changes as one commit on this computer; nothing is uploaded yet",
+        "writes Git objects and moves the branch in .git",
+    ),
+    "update_working_files": (
+        "Brings your folder in line with downloaded commits without overwriting uncommitted work",
+        "may write or delete working files and .git/index",
+    ),
+    "rebase_onto_upstream": (
+        "Re-applies your local commits on top of newer remote ones",
+        "changes .git and possibly working files",
+    ),
+    "check_internet": (
+        "Tests the internet connection; compression continues even without it",
+        "none",
+    ),
+    "push_oldest_commit": (
+        "Downloads remote changes, then uploads the oldest waiting commit",
+        "changes .git; may update working files with incoming changes",
+    ),
+    "push_in_background": (
+        "Uploads commits while compression carries on, waiting longer after each failure",
+        "as for push_oldest_commit",
+    ),
+    "run_guarded": ("Passes a background thread's failure to the main thread", "none"),
+    "start_thread": ("Starts work that runs alongside the main loop", "none"),
+    "process_pdf": (
+        "Runs one PDF job and schedules a solo retry if it ran out of memory",
+        "as for process_pdf_in_folder",
+    ),
+    "start_pdf_jobs": (
+        "Gives ready PDFs to free workers while the batch has room",
+        "the queued PDFs",
+    ),
+    "run_synchronization": (
+        "Performs startup checks, then repeatedly compresses, stages and commits until stopped",
+        "the whole repository",
+    ),
+    "log_overview": (
+        "Shows what each worker, the queue and the upload are doing",
+        "reads .git",
+    ),
+    "log_completion_status": (
+        "Says whether anything is left to compress or upload",
+        "reads repository status",
+    ),
+    "clean_up": (
+        "Stops background work and removes scratch files when the script ends",
+        "deletes .git/auto-sync-tmp",
+    ),
+    "main": (
+        "Starts the script and turns each kind of ending into an exit code",
+        "none directly",
+    ),
+    "hide_secrets": (
+        "Removes passwords and tokens from web addresses before they are printed",
+        "none",
+    ),
+    "format_bytes": ("Turns a byte count into readable units", "none"),
+    "format_duration": ("Turns seconds into hours, minutes and seconds", "none"),
+    "get_available_megabytes": ("Measures free space on a disk", "reads disk usage"),
+    "get_available_memory_megabytes": (
+        "Measures memory usable without swapping",
+        "reads system figures",
+    ),
+    "get_cpu_count": (
+        "Counts the CPU cores available to the script",
+        "reads system figures",
+    ),
+    "get_memory_budget_megabytes": (
+        "Sets the memory allowance of one PDF job (Linux only)",
+        "reads system figures",
+    ),
+    "limit_memory": (
+        "Applies that allowance to a helper process, so it cannot exhaust the computer",
+        "none",
+    ),
+    "get_file_signature": (
+        "Takes a file's time and size, used to notice changes made while it is processed",
+        "reads file details only",
+    ),
+    "remove_file": ("Deletes a file if it exists", "DELETES the file it is given"),
+    "calculate_checksum": (
+        "Builds a stable number used to name the single-instance lock",
+        "none",
+    ),
+    "list_remote": (
+        "Tests the login and checks that both repositories use the same hash format",
+        "reads SSH keys and .git",
+    ),
+    "take_inventory": (
+        "Records what a PDF contains, to compare before and after compression",
+        "reads the PDF copy",
+    ),
+    "measure_page_bytes": (
+        "Estimates how much space each page uses",
+        "reads the PDF copy",
+    ),
+    "get_paths_with_status": (
+        "Asks Git which files are new, changed, deleted or staged",
+        "reads the repository",
+    ),
+    "get_changed_pdfs": (
+        "Lists PDFs that are new or differ from what Git has; unchanged ones are ignored",
+        "reads the repository",
+    ),
+    "is_open_elsewhere": (
+        "Checks whether another program is using a file",
+        "does not read its content",
+    ),
+    "validate_pdf_before_opening": (
+        "A quick check for an empty file or a missing PDF header",
+        "reads the first 1024 bytes",
+    ),
+    "flush_to_disk": (
+        "Waits until data is safely on the disk before relying on it",
+        "the file or folder given",
+    ),
+    "compress_and_stage_pdf": (
+        "Gives one PDF its own scratch folder and removes it afterwards",
+        "a folder in .git/auto-sync-tmp",
+    ),
+    "find_blank_pages": (
+        "Looks for pages with nothing visible in one PDF",
+        "reads that PDF only",
+    ),
+    "replay_commit": (
+        "Rebuilds one local commit on a newer base and stops on a conflict",
+        "writes Git objects in .git",
+    ),
+    "ping_host": ("Contacts one well-known address to test the connection", "none"),
+    "watch_internet": ("Repeats the internet check in the background", "none"),
+    "get_oldest_unpushed_commit": (
+        "Finds the next commit that still has to be uploaded",
+        "reads .git",
+    ),
+    "stop_background_work": (
+        "Ends helper processes and threads before the script exits",
+        "none directly",
+    ),
+    "commit_batch": (
+        "Commits the staged batch and wakes the upload thread",
+        "changes .git",
+    ),
+}
+
 log_lock = threading.RLock()  # keeps lines from different threads apart
 
 
@@ -373,6 +748,9 @@ log_lock = threading.RLock()  # keeps lines from different threads apart
 # calling function, then the message. Messages below LOG_LEVEL_NUMBER are dropped.
 # caller_depth says how many stack frames up the function to be named is. A lock stops
 # threads from mixing their lines.
+# In more detail: Every message goes through here, so all lines share one layout.
+#   Messages below the chosen level are dropped, passwords in web addresses are
+#   hidden and the plain-language explanation is added at the end.
 def write_log_message(level, message, caller_depth=1):  # print one log line
     if (
         LEVEL_NUMBERS.get(level, 2) < configuration.LOG_LEVEL_NUMBER
@@ -385,6 +763,9 @@ def write_log_message(level, message, caller_depth=1):  # print one log line
         )  # local date and time
         milliseconds = int(now * 1000) % 1000  # for ordering fast events
         function_name = sys._getframe(caller_depth).f_code.co_name  # who is logging
+        if function_name in EXPLANATIONS:
+            what, files = EXPLANATIONS[function_name]
+            message = f"{message} || WHAT IS HAPPENING: {what}. || FILES: {files}."
         print(
             f"{timestamp}.{milliseconds:03d} [{level:<7}] [pid {os.getpid()} {threading.current_thread().name}] {function_name}: {hide_secrets(str(message))}",
             flush=True,
@@ -395,6 +776,7 @@ def write_log_message(level, message, caller_depth=1):  # print one log line
 
 # Small functions called so often that tracing them would bury everything else.
 UNTRACED_FUNCTIONS = {
+    "describe_file",
     "write_log_message",
     "write_decision_message",
     "log_function_call",
@@ -426,6 +808,9 @@ LOGGED_EVENTS = {
 
 
 # Removes user names, passwords and tokens from web addresses.
+# What it does and why: Removes passwords and tokens from web addresses before they
+#   are printed.
+# Files used or changed: none.
 def hide_secrets(text):
     return re.sub(r"(https?://)[^/@\s'\"]+@", r"\1***@", text)
 
@@ -450,6 +835,9 @@ call_times = threading.local()  # when each running function started, per thread
 
 # Logs every function of this script: the values it was given, what it returned and how
 # long it took.
+# What it does and why: Records when each function starts and ends, the values it
+#   received and how long it took, for troubleshooting.
+# Files used or changed: none.
 def log_function_call(frame, event, argument):
     code = frame.f_code
     if (
@@ -476,14 +864,55 @@ def log_function_call(frame, event, argument):
     write_log_message("DEBUG", message, caller_depth=2)
 
 
-# Logs file changes and network connections, including those made inside libraries.
+# Explains what a file is for, judging by where it is.
+def describe_file(path):
+    path = path.replace(os.sep, "/")
+    for part, meaning in (
+        ("auto-sync-tmp", "temporary scratch file, removed automatically"),
+        ("auto-sync-memory", "list of PDFs that need more memory"),
+        ("auto-sync-blank", "saved results of the empty-page check"),
+        (".git/objects", "Git's stored file contents and commits"),
+        (".git/index", "Git's list of what goes into the next commit"),
+        (".git/refs", "Git's pointer to a branch"),
+        (".git/", "Git's own settings and records"),
+    ):
+        if part in path:
+            return meaning
+    if path.lower().endswith(".pdf"):
+        return "one of your PDF documents"
+    return "a file in or used by your project"
+
+
+# Logs files that Python code opens, renames or deletes, and network connections,
+# including those made inside libraries. Writing, renaming and deleting are shown at
+# INFO level; reading only at DEBUG. Files opened inside the PDF library's own C code
+# are not seen here; the compression messages describe those.
 def log_system_event(event, arguments):
-    if event in LOGGED_EVENTS:
+    if event == "open":
+        path, mode = arguments[0], arguments[1] or "r"
+        if not isinstance(path, (str, bytes)):
+            return
+        path = os.fsdecode(path)
+        if path.endswith((".py", ".pyc", ".so", ".pyd")) or path.startswith(
+            ("/proc", "/sys")
+        ):
+            return  # the program's own files and system figures
+        writing = any(letter in mode for letter in "wax+")
+        level = "DEBUG" if not writing or ".git" in path else "INFO"
+        action = "OPENING TO WRITE" if writing else "OPENING TO READ"
+        write_log_message(level, f"{action} '{path}' ({describe_file(path)})")
+    elif event in LOGGED_EVENTS:
         # the socket object is left out; only the address is of interest
         shown = (
             arguments[1:] if event.startswith(("socket.c", "socket.b")) else arguments
         )
-        write_log_message("DEBUG", f"{event}: {', '.join(map(repr, shown))}")
+        text = f"{event}: {', '.join(map(repr, shown))}"
+        level = "DEBUG"
+        if event in ("os.remove", "os.rename", "shutil.move", "shutil.copyfile"):
+            first = os.fsdecode(shown[0]) if isinstance(shown[0], (str, bytes)) else ""
+            text += f" ({describe_file(first)})"
+            level = "INFO"
+        write_log_message(level, f"FILE OR NETWORK ACTION {text}")
 
 
 # Sends the messages of Paramiko (SSH) and Dulwich (Git) to the console.
@@ -502,6 +931,9 @@ class ConsoleLogHandler(logging.Handler):
 
 # Turns on the detailed logging in this process. Called in the main process and in
 # every helper process.
+# In more detail: Only used at level 1. It also captures messages from the SSH and
+#   Git libraries and traces every function, which is useful for finding faults but
+#   very wordy.
 def start_detailed_logging():
     handler = ConsoleLogHandler()
     for name in ("paramiko", "dulwich"):
@@ -514,6 +946,9 @@ def start_detailed_logging():
 
 
 # Shows the progress messages that the Git server sends during fetch and push.
+# What it does and why: Passes on the progress text sent by the Git server during a
+#   download or upload.
+# Files used or changed: none.
 def log_server_progress(data):
     for line in data.decode(errors="replace").replace("\r", "\n").splitlines():
         if line.strip():
@@ -522,6 +957,9 @@ def log_server_progress(data):
 
 # Logs, at DEBUG level, why a file was accepted or passed over. It names the function
 # that made the decision rather than this helper.
+# What it does and why: Explains why a file was accepted for this batch, postponed
+#   or skipped.
+# Files used or changed: none.
 def write_decision_message(message):  # approve and deny messages
     write_log_message(
         "DEBUG", message, caller_depth=2
@@ -531,8 +969,42 @@ def write_decision_message(message):  # approve and deny messages
 # ---------------- Small helpers ----------------
 
 
+PROGRESS_SECONDS = 15  # how often to report progress while PDFs are being worked on
+current_steps = {}  # worker name -> (path, what it is doing, when that began)
+
+
+# Says which step a PDF has reached.
+# What it does and why: Tells you which stage one PDF has reached, so a long wait
+#   can be understood.
+# Files used or changed: the PDF named in the message.
+def log_step(path, step):
+    current_steps[threading.current_thread().name] = (path, step, time.monotonic())
+    write_log_message("INFO", f"NOW {step}: '{path}'")
+
+
+# Every PROGRESS_SECONDS, sums up what the workers are doing and what is still queued.
+# What it does and why: Summarises finished, running and queued PDF jobs.
+# Files used or changed: none.
+def log_progress():
+    now = time.monotonic()
+    if not (jobs or waiting) or now - runtime_state.progress_logged < PROGRESS_SECONDS:
+        return
+    runtime_state.progress_logged = now
+    write_log_message(
+        "INFO",
+        f"PROGRESS: {runtime_state.finished} PDF(s) finished, {len(jobs)} in progress, "
+        f"{len(waiting)} waiting in the queue (more may be found later)",
+    )
+    for name, (path, step, since) in sorted(current_steps.copy().items()):
+        write_log_message(
+            "INFO", f"PROGRESS {name}: {step} '{path}' for {int(now - since)}s"
+        )
+
+
 # Turns a byte count into readable text using 1024-based units, for example 1536 becomes
 # "1.5 KiB". Plain bytes are shown without a decimal.
+# What it does and why: Turns a byte count into readable units.
+# Files used or changed: none.
 def format_bytes(byte_count):  # readable size such as 12.3 MiB
     units = ("B", "KiB", "MiB", "GiB", "TiB")  # unit names
     unit_index = 0  # start with bytes
@@ -545,18 +1017,24 @@ def format_bytes(byte_count):  # readable size such as 12.3 MiB
 
 
 # Turns a number of seconds into text such as 1h05m09s for the log.
+# What it does and why: Turns seconds into hours, minutes and seconds.
+# Files used or changed: none.
 def format_duration(seconds):  # hours, minutes and seconds
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m{seconds % 60:02d}s"  # build the text
 
 
 # Returns the free disk space, in megabytes, of the filesystem that holds the given
 # path.
+# What it does and why: Measures free space on a disk.
+# Files used or changed: reads disk usage.
 def get_available_megabytes(path):  # free disk space
     return shutil.disk_usage(path).free // (1024 * 1024)  # bytes to megabytes
 
 
 # Returns the memory that can be used without swapping, or 0 when it cannot be read,
 # meaning "unknown".
+# What it does and why: Measures memory usable without swapping.
+# Files used or changed: reads system figures.
 def get_available_memory_megabytes():  # usable memory, 0 = unknown
     try:
         return psutil.virtual_memory().available // (1024 * 1024)
@@ -565,6 +1043,8 @@ def get_available_memory_megabytes():  # usable memory, 0 = unknown
 
 
 # Number of CPU cores this process may use.
+# What it does and why: Counts the CPU cores available to the script.
+# Files used or changed: reads system figures.
 def get_cpu_count():
     if hasattr(os, "sched_getaffinity"):  # Linux
         return len(os.sched_getaffinity(0))
@@ -574,6 +1054,8 @@ def get_cpu_count():
 # Looks for a cgroup v2 memory limit on the process's own group (containers and systemd
 # services use these) and returns how much room is left under it. Returns None when
 # there is no limit or it cannot be read. Parent groups and cgroup v1 are not checked.
+# In more detail: Containers can have less memory than the whole computer. Reading
+#   their limit avoids starting more work than the container can hold.
 def get_free_container_megabytes():  # room left under a container limit, or None
     try:  # cgroup v2; "max" means no limit
         with open("/proc/self/cgroup") as group_file:
@@ -590,6 +1072,9 @@ def get_free_container_megabytes():  # room left under a container limit, or Non
 
 # Chooses how many workers to run from this computer's state right now: CPU cores this
 # process may use, cores already busy, and free memory (also under a container limit).
+# What it does and why: Chooses how many jobs run at once, from CPU cores, current
+#   CPU load and free memory; more workers are faster but need more memory.
+# Files used or changed: reads system figures only.
 def decide_worker_count(job, megabytes_per_worker):
     cores = get_cpu_count()
     percent = psutil.cpu_percent(interval=1)  # load over one second
@@ -612,6 +1097,8 @@ def decide_worker_count(job, megabytes_per_worker):
 # used as given (0 means no limit). "auto" takes 75% of the free memory, or of the room
 # left in the container if that is smaller. Returns 0 (no limit) if free memory is
 # unknown.
+# What it does and why: Sets the memory allowance of one PDF job (Linux only).
+# Files used or changed: reads system figures.
 def get_memory_budget_megabytes():  # memory one PDF job may use, 0 = no limit
     if not IS_LINUX:  # the limit cannot be enforced elsewhere
         return 0
@@ -631,6 +1118,9 @@ def get_memory_budget_megabytes():  # memory one PDF job may use, 0 = no limit
 # Runs inside a PDF helper process. Sets RLIMIT_AS to the address space already in use
 # plus the given budget, so allocations beyond it fail in this process only. The main
 # script and the network jobs are never limited.
+# What it does and why: Applies that allowance to a helper process, so it cannot
+#   exhaust the computer.
+# Files used or changed: none.
 def limit_memory(megabytes):  # applies to this helper process only
     if sys.platform == "win32" or not megabytes:
         return
@@ -644,6 +1134,8 @@ def limit_memory(megabytes):  # applies to this helper process only
 
 
 # Returns the current time as whole seconds since 1970.
+# In more detail: Whole seconds are precise enough for the age of files and the time
+#   between pushes.
 def get_current_time():  # seconds since 1970
     return int(time.time())  # whole seconds
 
@@ -651,6 +1143,9 @@ def get_current_time():  # seconds since 1970
 # Returns (modification time, size) without following symbolic links, or None if the
 # file cannot be read. Comparing two signatures is how the script notices that a file
 # changed while it was being worked on.
+# What it does and why: Takes a file's time and size, used to notice changes made
+#   while it is processed.
+# Files used or changed: reads file details only.
 def get_file_signature(path):  # (modification time, size), or None
     try:  # the file may be gone
         status = os.lstat(path)  # do not follow symbolic links
@@ -661,6 +1156,8 @@ def get_file_signature(path):  # (modification time, size), or None
 
 # Deletes a file and does nothing if it is already gone. Other errors, such as missing
 # permission, are passed on to the caller.
+# What it does and why: Deletes a file if it exists.
+# Files used or changed: DELETES the file it is given.
 def remove_file(path):  # delete a file if it exists
     try:  # try to delete
         try:
@@ -676,12 +1173,17 @@ def remove_file(path):  # delete a file if it exists
 
 # True when the file name ends in .pdf, in any mix of upper and lower case. Only the
 # name is checked here, not the content.
+# In more detail: Only the file name is looked at here; whether the content is
+#   really a PDF is checked later.
 def is_pdf(path):  # does the name end in .pdf?
     return path.lower().endswith(".pdf")  # ignore case
 
 
 # Calculates the same CRC as the Unix cksum program. It is used to build a short, stable
 # name for the single-instance lock from the repository path.
+# What it does and why: Builds a stable number used to name the single-instance
+#   lock.
+# Files used or changed: none.
 def calculate_checksum(data):  # same number as the Unix "cksum" program
     length = len(data)  # number of bytes
     length_bytes = bytearray()  # the length is part of the checksum
@@ -704,6 +1206,8 @@ def calculate_checksum(data):  # same number as the Unix "cksum" program
 
 # Explains which environment variable has a bad value, on standard error, and exits with
 # code 2.
+# In more detail: A wrong setting is reported before any repository file is touched,
+#   so nothing needs to be undone.
 def report_option_error(message):  # show a configuration mistake
     print(
         f"upload.py: {message}. Fix that environment variable and run again.",
@@ -715,6 +1219,9 @@ def report_option_error(message):  # show a configuration mistake
 # Reads every entry of OPTION_DEFINITIONS from the environment (or takes its default),
 # checks the value according to its kind, converts numbers and switches to int, and
 # stores the result on the configuration object.
+# What it does and why: Loads each setting from an environment variable or its
+#   default and rejects invalid values before any work begins.
+# Files used or changed: none.
 def apply_options():  # load and check all settings
     write_log_message(
         "DEBUG",
@@ -763,6 +1270,9 @@ def apply_options():  # load and check all settings
 
 # Logs every setting with its current value, its default, whether it came from the
 # environment and what it means.
+# What it does and why: Lists every setting in use, so you can see why the script
+#   behaves as it does.
+# Files used or changed: none.
 def log_all_options():  # show every setting
     write_log_message(
         "INFO", "===== OPTIONS (the settings used for this run) ====="
@@ -784,6 +1294,8 @@ def log_all_options():  # show every setting
 # Replacement for a Dulwich 1.2.22 method that only accepts SHA-1 ids. When the server
 # confirms it has a commit, this walks that commit's ancestors and stops offering them,
 # for SHA-1 and SHA-256 alike.
+# In more detail: Without this correction, downloading into a SHA-256 repository
+#   would fail inside the Git library.
 def acknowledge_object(walker, sha):  # Dulwich 1.2.22 only accepts SHA-1 ids here
     ancestors = {sha}
     while walker.heads:
@@ -870,6 +1382,8 @@ class SSHClient(dulwich.client.SSHGitClient):
 
 # Splits an ssh:// URL or the short user@host:path form into (user, host, port, path).
 # Returns None for anything else.
+# In more detail: Both common ways of writing an SSH address are understood;
+#   anything else is rejected.
 def parse_ssh_url(url):  # (user, host, port, path), or None if it is not SSH
     if url.startswith("ssh://"):
         parts = urllib.parse.urlsplit(url)
@@ -881,6 +1395,8 @@ def parse_ssh_url(url):  # (user, host, port, path), or None if it is not SSH
 
 # Builds the SSH client for a remote URL and tells it which object format (SHA-1 or
 # SHA-256) the local repository uses.
+# In more detail: Creates the connection object used by the login test, the download
+#   and the upload.
 def open_remote(repository, url, ssh_settings):  # (client, path on the server)
     user, host, port, path = parse_ssh_url(url)
     client = SSHClient(
@@ -893,6 +1409,9 @@ def open_remote(repository, url, ssh_settings):  # (client, path on the server)
 # Network job: asks the server for its references to prove that login works. Returns
 # "mismatch" when the server's object ids have a different length from the local ones,
 # meaning the hash formats differ.
+# What it does and why: Tests the login and checks that both repositories use the
+#   same hash format.
+# Files used or changed: reads SSH keys and .git.
 def list_remote(root, url, ssh_settings):  # test the connection
     with Repo(root) as repository:
         client, path = open_remote(repository, url, ssh_settings)
@@ -905,6 +1424,9 @@ def list_remote(root, url, ssh_settings):  # test the connection
 
 # Network job: downloads the commits of the upstream branch and moves the local tracking
 # reference to them. It does not touch your files.
+# What it does and why: Downloads new commits from the remote branch without
+#   touching your working files.
+# Files used or changed: writes Git objects and the tracking reference inside .git.
 def fetch_remote(root, url, ssh_settings, merge_reference, tracking_reference):
     with Repo(root) as repository:
         client, path = open_remote(repository, url, ssh_settings)
@@ -923,6 +1445,9 @@ def fetch_remote(root, url, ssh_settings, merge_reference, tracking_reference):
 
 # Network job: uploads the current commit to the upstream branch. A refusal from the
 # server is raised as an error. On success the tracking reference is updated.
+# What it does and why: Uploads one commit to the remote repository over SSH.
+# Files used or changed: reads Git objects in .git and your SSH keys; updates the
+#   tracking reference.
 def push_remote(
     root, url, ssh_settings, merge_reference, tracking_reference, commit_id=None
 ):
@@ -953,6 +1478,8 @@ def push_remote(
 # Turns a library message that mentions memory or allocation into MemoryError. This
 # matters because a shortage of memory must never be mistaken for a damaged file, which
 # could be deleted.
+# In more detail: A memory shortage says nothing about the file, so it must never
+#   lead to a PDF being treated as damaged.
 def stop_if_out_of_memory(message):  # running short proves nothing about the file
     if MEMORY_PATTERN.search(message):
         raise MemoryError(message)
@@ -964,6 +1491,8 @@ INK_MINIMUM = INK_TILE * INK_TILE * 6  # differences below this are compression 
 INK_SHARE = 0.35  # a square may gain or lose at most this share of its ink
 
 
+# In more detail: Comparing small squares finds missing text or pictures while
+#   ignoring the slight noise that compression causes.
 def count_changed_squares(old, new):  # old and new are (width, compressed gray pixels)
     if old[0] != new[0]:
         return 1
@@ -993,6 +1522,9 @@ def count_changed_squares(old, new):  # old and new are (width, compressed gray 
 # page its words, pictures with position and pixel size, number of drawings, links,
 # comments, form fields and a tiny grayscale snapshot. Text inside scanned pictures is
 # not read.
+# What it does and why: Records what a PDF contains, to compare before and after
+#   compression.
+# Files used or changed: reads the PDF copy.
 def take_inventory(document):  # everything a person could miss after compression
     attachments = []
     for name in document.embfile_names():
@@ -1045,6 +1577,8 @@ def take_inventory(document):  # everything a person could miss after compressio
 # Estimates how much of the file each page uses, by adding up the stored data of every
 # object the page refers to. Data shared by several pages is divided equally between
 # them. Used only for the log.
+# What it does and why: Estimates how much space each page uses.
+# Files used or changed: reads the PDF copy.
 def measure_page_bytes(document):  # per page: (stored bytes, image bytes, images)
     # A page's size is the stored data it uses: drawing instructions, images, fonts.
     # Data shared by several pages is divided equally between them.
@@ -1091,6 +1625,10 @@ def measure_page_bytes(document):  # per page: (stored bytes, image bytes, image
 # decodes every internal stream. verdict is 0 for good, 1 for damaged and 2 for "could
 # not be checked" (for example password protected). Only a damaged verdict can lead to
 # deletion. For a good file it also returns the inventory and page sizes.
+# What it does and why: Checks that a PDF opens, every page parses and stored data
+#   decodes, so damaged files are not uploaded.
+# Files used or changed: reads a private copy or the compressed copy; changes
+#   nothing.
 def inspect_pdf_file(
     path, label=None
 ):  # verdict: 0 = valid, 1 = damaged, 2 = unchecked
@@ -1240,6 +1778,10 @@ BITONAL_IMAGE_DPI = 200  # target for black-and-white scans (0 = leave them alon
 # BITONAL_IMAGE_DPI, fonts are left as they are and the file is saved with
 # unused objects dropped. The source file is not changed. Known limit: a picture shared
 # by several pages can be downsampled more than once.
+# What it does and why: Makes a smaller copy by downsampling sharp pictures and
+#   removing unused data.
+# Files used or changed: reads input.pdf and writes output.pdf in .git/auto-sync-
+#   tmp; your original is not touched.
 def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole file
     with pymupdf.open(source_path, filetype="pdf") as document:  # open the source
         threshold = dots_per_inch + dots_per_inch // 10  # 10% above the target
@@ -1290,6 +1832,9 @@ def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole fil
 # Entry point of every helper process. Applies the memory limit, runs the requested
 # function and sends back ("ok", result), ("error", reason) or ("killed", reason) when
 # memory ran out.
+# What it does and why: Runs one job in a separate process, so a crash or hang
+#   cannot stop the main script.
+# Files used or changed: whatever that job uses.
 def execute_in_worker(
     connection, function, arguments, log_level, memory_megabytes
 ):  # runs inside the worker
@@ -1298,6 +1843,8 @@ def execute_in_worker(
     sys.stdout.reconfigure(errors="backslashreplace")  # odd names must not crash
     if log_level == 1:
         start_detailed_logging()
+    elif log_level == 2:
+        sys.addaudithook(log_system_event)
     write_log_message(
         "DEBUG",
         f"Helper process started to run {function.__name__} (a separate process, so a crash or hang cannot stop the main script)",
@@ -1324,6 +1871,9 @@ def execute_in_worker(
 
 # Waits for the answer of a helper process and reports every 10 seconds that it is still
 # working and how much memory it uses. Returns False when the time limit is reached.
+# What it does and why: Waits for a helper process and reports that it is still
+#   working.
+# Files used or changed: none.
 def wait_for_answer(label, receiver, worker, timeout_seconds):
     started = time.monotonic()
     while True:
@@ -1337,7 +1887,7 @@ def wait_for_answer(label, receiver, worker, timeout_seconds):
         except psutil.Error:
             memory = "unknown"
         write_log_message(
-            "DEBUG",
+            "INFO",
             f"[{label}] still working after {int(time.monotonic() - started)}s "
             f"(process {worker.pid}, memory in use: {memory})",
         )
@@ -1347,6 +1897,9 @@ def wait_for_answer(label, receiver, worker, timeout_seconds):
 # cannot take down the script. Returns (status, value), where status is ok, error,
 # killed or timeout. PDF jobs also get a memory limit, and a memory failure is
 # remembered for the report.
+# What it does and why: Starts a helper process, enforces its time limit and
+#   collects the result.
+# Files used or changed: whatever that job uses.
 def run_in_worker_process(
     label, timeout_seconds, function, *arguments
 ):  # returns (status, value)
@@ -1412,6 +1965,8 @@ def run_in_worker_process(
 
 # Accepts either one key file or a folder. For a folder it returns the usual key names
 # first, then any key with a matching .pub file.
+# In more detail: Finds which SSH key files to offer to the server. The key contents
+#   are never printed.
 def find_private_keys(location):  # a key file, or the keys in a folder
     location = os.path.expanduser(location)  # expand ~
     if not os.path.isdir(location):  # a single key file
@@ -1429,6 +1984,8 @@ def find_private_keys(location):  # a key file, or the keys in a folder
 
 # Collects the SSH settings into a plain dictionary that can be handed to a helper
 # process.
+# In more detail: Plain data is collected because helper processes cannot share
+#   objects with the main script.
 def get_ssh_settings():  # options handed to network workers
     return {  # plain data can be sent to a process
         "private_keys": (
@@ -1441,6 +1998,8 @@ def get_ssh_settings():  # options handed to network workers
 
 # Returns the first waiting time between retries, never longer than the configured
 # maximum.
+# In more detail: The pause after the first failure, kept within the configured
+#   maximum.
 def get_first_retry_delay():  # first pause
     return min(
         configuration.NETWORK_RETRY_DELAY_SECONDS,
@@ -1449,6 +2008,8 @@ def get_first_retry_delay():  # first pause
 
 
 # Doubles the waiting time, up to the configured maximum.
+# In more detail: Each further failure doubles the pause, so an unreachable server
+#   is not contacted constantly.
 def get_next_retry_delay(delay):  # following pause
     return min(
         delay * 2, configuration.NETWORK_RETRY_MAX_DELAY_SECONDS
@@ -1456,6 +2017,9 @@ def get_next_retry_delay(delay):  # following pause
 
 
 # Logs the wait and sleeps for that long.
+# What it does and why: Pauses after a failure, so a temporary problem has time to
+#   clear.
+# Files used or changed: none.
 def wait_before_retry(delay):  # pause between attempts
     write_log_message(
         "INFO",
@@ -1470,6 +2034,8 @@ def wait_before_retry(delay):  # pause between attempts
 
 # Runs in a background thread and copies new lines from another program's log into this
 # output. It reopens the file when it is replaced or truncated.
+# What it does and why: Copies new lines of another program's log into this output.
+# Files used or changed: reads the files named in EXTRA_LOG_FILES.
 def follow_log_file(path):  # print lines added to another log
     label = os.path.basename(path)  # short name
     log_file, pending_text, first_opening = None, "", True  # reader state
@@ -1505,6 +2071,8 @@ def follow_log_file(path):  # print lines added to another log
 
 # Starts one follow_log_file thread for every file named in EXTRA_LOG_FILES, expanding
 # wildcards.
+# What it does and why: Starts a reader for each extra log file you listed.
+# Files used or changed: reads the files named in EXTRA_LOG_FILES.
 def start_following_extra_logs():  # start one reader per file
     for pattern in configuration.EXTRA_LOG_FILES.split():  # space-separated names
         for path in sorted(glob.glob(pattern)) or [pattern]:  # expand wildcards
@@ -1522,6 +2090,9 @@ def start_following_extra_logs():  # start one reader per file
 
 # Logs the totals since start: PDFs made smaller, kept, too large and deleted, bytes
 # saved, and what was pushed.
+# What it does and why: Totals what has been compressed, kept, deleted and uploaded
+#   since the script started.
+# Files used or changed: none.
 def log_statistics():  # totals so far
     saved = runtime_state.bytes_before - runtime_state.bytes_after  # bytes saved
     percent = (
@@ -1557,6 +2128,9 @@ def log_statistics():  # totals so far
 # Every HEARTBEAT_SECONDS, logs how full the next batch is, how long since the last
 # push, free disk space and the totals. The check happens once per cycle, so long jobs
 # delay it.
+# What it does and why: A regular sign that the script is alive, with batch size and
+#   free disk space.
+# Files used or changed: reads disk usage only.
 def log_heartbeat_if_due(files, size, age):  # periodic sign of life
     current_time = get_current_time()  # now
     if (
@@ -1584,6 +2158,7 @@ def log_heartbeat_if_due(files, size, age):  # periodic sign of life
 
 # Walks up from a folder until it finds one that contains .git. Returns "" if there is
 # none.
+# In more detail: Lets the script be started from any folder inside the repository.
 def find_repository_root(directory):  # folder holding .git, or "" if none
     directory = os.path.realpath(directory)
     while not os.path.exists(os.path.join(directory, ".git")):
@@ -1596,6 +2171,9 @@ def find_repository_root(directory):  # folder holding .git, or "" if none
 # Prevents two copies of the script from working on the same repository, using a Linux
 # abstract socket named after the repository path. No lock file is created and the
 # kernel releases it when the process ends.
+# What it does and why: Stops a second copy of the script from working on the same
+#   repository at the same time.
+# Files used or changed: creates no file (on macOS it locks the repository folder).
 def acquire_single_instance_lock():  # one process per repository, no lock file
     found = find_repository_root(configuration.REPOSITORY_DIRECTORY)
     target = found or configuration.REPOSITORY_DIRECTORY  # .git folder if present
@@ -1632,6 +2210,9 @@ def acquire_single_instance_lock():  # one process per repository, no lock file
 
 # Opens the repository, makes its top folder the working folder and refuses to continue
 # if there are unresolved conflicts, an unfinished rebase or Git LFS.
+# What it does and why: Finds the repository and refuses to start if it is in an
+#   unsafe state, such as an unresolved conflict.
+# Files used or changed: reads .git and .gitattributes.
 def enter_repository_root():  # open the repository
     root = find_repository_root(configuration.REPOSITORY_DIRECTORY)
     if not root:
@@ -1668,6 +2249,9 @@ def enter_repository_root():  # open the repository
 # compressed copies and files waiting to replace originals. Whatever an earlier run left
 # there (crash, power cut, kill) is deleted first. This is safe because only one copy of
 # the script runs per repository. It is on disk, not in a RAM-backed /tmp.
+# What it does and why: Creates a clean scratch folder and removes leftovers from an
+#   earlier run.
+# Files used or changed: deletes and recreates .git/auto-sync-tmp.
 def prepare_temporary_directory():
     folder = os.path.join(runtime_state.repository.controldir(), "auto-sync-tmp")
     if os.path.lexists(folder):
@@ -1682,6 +2266,7 @@ def prepare_temporary_directory():
 
 
 # Reads one value from the Git configuration and returns "" when it is not set.
+# In more detail: Reads settings from the Git configuration without changing them.
 @with_git_lock
 def get_config_value(section, name):  # text from the Git configuration, or ""
     try:
@@ -1692,6 +2277,8 @@ def get_config_value(section, name):  # text from the Git configuration, or ""
 
 # Works out the checked-out branch, its remote, the remote branch it follows and the
 # URLs. Stops with an explanation if the branch has no upstream.
+# In more detail: Every upload needs to know which branch is checked out and where
+#   it is sent.
 @with_git_lock
 def get_upstream_branch():  # current branch and where it is pushed
     references = runtime_state.repository.refs
@@ -1720,6 +2307,8 @@ def get_upstream_branch():  # current branch and where it is pushed
 
 # Counts the commits that can be reached from include but not from exclude, like git
 # rev-list --count exclude..include.
+# In more detail: Used to tell whether there are commits still to upload or to
+#   download.
 @with_git_lock
 def count_commits(include, exclude):  # commits reachable from one but not the other
     walker = runtime_state.repository.get_walker(include=[include], exclude=[exclude])
@@ -1728,6 +2317,8 @@ def count_commits(include, exclude):  # commits reachable from one but not the o
 
 # Rewrites an http or https remote URL into the SSH form and leaves other URLs as they
 # are. Any user name, password and port in the web URL are dropped.
+# In more detail: Converts a web address into SSH form and drops any password that
+#   was stored in it.
 def to_ssh_url(url, username):  # http(s) URL -> SSH form; others unchanged
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https"):
@@ -1738,6 +2329,9 @@ def to_ssh_url(url, username):  # http(s) URL -> SSH form; others unchanged
 
 # Applies to_ssh_url to the remote's url and pushurl and saves any change in the
 # repository's Git configuration.
+# What it does and why: Rewrites a web address for the remote into SSH form, because
+#   only SSH is supported.
+# Files used or changed: may change .git/config.
 def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
     config = runtime_state.repository.get_config()
     section = (b"remote", remote_name.encode())
@@ -1758,6 +2352,9 @@ def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
 
 # At startup, converts the remote to SSH if needed and checks the URL and key path. It
 # does not use the network; the connection is tested before the first push.
+# What it does and why: Checks the remote address and SSH key path before real work
+#   starts.
+# Files used or changed: reads .git/config; may change it.
 def verify_remote_access():  # test the login early
     write_log_message("DEBUG", "Checking the remote settings")
     remote = get_upstream_branch().remote
@@ -1778,6 +2375,8 @@ def verify_remote_access():  # test the login early
 
 # Stops the script when the disk of the repository or of the temporary folder has less
 # than MIN_FREE_DISK_MB free.
+# What it does and why: Stops the script before a full disk can damage files.
+# Files used or changed: reads disk usage only.
 def verify_free_disk_space():  # a full disk could damage files
     repository_free = get_available_megabytes(".")  # repository disk
     work_free = get_available_megabytes(runtime_state.work_directory)  # temporary disk
@@ -1797,6 +2396,9 @@ def verify_free_disk_space():  # a full disk could damage files
 
 # Logs the details useful for troubleshooting: versions, user, processor cores, memory,
 # branch, commit, object format and the number of pending files.
+# What it does and why: Records versions, hardware and repository state for
+#   troubleshooting.
+# Files used or changed: reads the repository; changes nothing.
 def log_environment_report():  # details for troubleshooting
     if importlib.metadata.version("dulwich") != TESTED_DULWICH_VERSION:
         write_log_message(
@@ -1842,6 +2444,8 @@ STAGED_ANY = STAGED_PRESENT | STAGED_DELETED
 
 # Asks Dulwich for the repository status and returns the paths whose state matches the
 # flags (changed, deleted or staged). Folders are left out.
+# What it does and why: Asks Git which files are new, changed, deleted or staged.
+# Files used or changed: reads the repository.
 @with_git_lock
 def get_paths_with_status(flags):  # paths matching the flags
     result = porcelain.status(runtime_state.repository.path, untracked_files="all")
@@ -1865,24 +2469,31 @@ def get_paths_with_status(flags):  # paths matching the flags
 
 # PDFs that are new, or whose content differs from what Git has. Unchanged ones are
 # ignored.
+# What it does and why: Lists PDFs that are new or differ from what Git has;
+#   unchanged ones are ignored.
+# Files used or changed: reads the repository.
 @with_git_lock
 def get_changed_pdfs():
     return [path for path in get_paths_with_status(WORKTREE_CHANGED) if is_pdf(path)]
 
 
 # True when the path is in the Git index.
+# In more detail: A tracked file is one Git already knows about, which matters for
+#   deletions and ignore rules.
 @with_git_lock
 def is_tracked(path):  # does Git know the file?
     return os.fsencode(path) in runtime_state.repository.open_index()
 
 
 # Number of files, including deletions, waiting for the next commit.
+# In more detail: Used to respect the limit on how many files one commit may hold.
 @with_git_lock
 def count_staged_files():  # files waiting for a commit
     return len(get_paths_with_status(STAGED_ANY))  # count them
 
 
 # Total size on disk of the staged files. Deleted files add nothing.
+# In more detail: Used to respect the size limit of one upload.
 @with_git_lock
 def count_staged_bytes():  # size of staged files
     signatures = map(
@@ -1892,6 +2503,8 @@ def count_staged_bytes():  # size of staged files
 
 
 # Stages the given paths, like git add, including deletions. A failure stops the script.
+# What it does and why: Marks files to go into the next commit, like git add.
+# Files used or changed: changes .git/index and adds Git objects.
 @with_git_lock
 def stage_paths(paths, failure_message):  # like "git add", including deletions
     try:
@@ -1906,6 +2519,8 @@ def stage_paths(paths, failure_message):  # like "git add", including deletions
 
 # Adds a rule to .git/info/exclude, which ignores files on this computer only and leaves
 # .gitignore alone.
+# What it does and why: Makes Git ignore a path on this computer only.
+# Files used or changed: changes .git/info/exclude; your .gitignore is untouched.
 @with_git_lock
 def add_local_ignore_rule(rule):  # ignore without editing .gitignore
     exclude_path = os.path.join(runtime_state.repository.commondir(), "info", "exclude")
@@ -1930,6 +2545,8 @@ def add_local_ignore_rule(rule):  # ignore without editing .gitignore
 
 # Ignores a file that is over the size limit, escaping characters that would otherwise
 # act as wildcards. The rule does not affect a file Git already tracks.
+# What it does and why: Keeps a file that is too large for GitHub out of the upload.
+# Files used or changed: the file stays on disk; .git/info/exclude gets a rule.
 def exclude_oversized_file(path):  # GitHub would refuse it
     escaped_path = re.sub(r"([\]\[\\*?])", r"\\\1", path)  # escape wildcard characters
     escaped_path = re.sub(r" \Z", r"\\ ", escaped_path)  # escape a trailing space
@@ -1945,6 +2562,8 @@ def exclude_oversized_file(path):  # GitHub would refuse it
 
 # Looks through the running processes for one that has this file open. Processes this
 # user may not inspect are skipped, so it cannot see everything.
+# What it does and why: Checks whether another program is using a file.
+# Files used or changed: does not read its content.
 def is_open_elsewhere(path):  # is another process using the file?
     if sys.platform == "win32":  # ask to open it without sharing it with anyone
         handle = kernel32.CreateFileW(
@@ -1968,6 +2587,9 @@ def is_open_elsewhere(path):  # is another process using the file?
 
 # A PDF is ready when it exists, has no matching .part file, has been unchanged for
 # PDF_SETTLE_SECONDS and no visible process has it open.
+# What it does and why: Makes sure a PDF is complete and not in use before it is
+#   handled.
+# Files used or changed: looks at the PDF and any matching .part file.
 def is_pdf_finished_downloading(path):  # complete and unused?
     signature = get_file_signature(path)  # time and size
     if signature is None:  # gone
@@ -2000,6 +2622,8 @@ def is_pdf_finished_downloading(path):  # complete and unused?
 
 # Returns up to limit new or changed PDFs that are ready, smallest first. Files skipped
 # earlier stay skipped until they change.
+# What it does and why: Picks new or changed PDFs that are ready, smallest first.
+# Files used or changed: reads file sizes and times.
 def list_pdfs_to_compress(limit, exclude=()):  # ready PDFs, smallest first
     candidates = []  # possible files
     current_time = get_current_time()  # now
@@ -2040,6 +2664,8 @@ def list_pdfs_to_compress(limit, exclude=()):  # ready PDFs, smallest first
 
 # Chooses the other changes to stage: non-PDF files that are new or modified, and
 # deletions of any type, within the room left in the batch.
+# What it does and why: Picks non-PDF changes and deletions that fit in this batch.
+# Files used or changed: reads file sizes and times.
 def list_other_changed_files(room_files, room_bytes):  # non-PDF changes and deletions
     paths = [
         path for path in get_paths_with_status(WORKTREE_CHANGED) if not is_pdf(path)
@@ -2099,6 +2725,7 @@ def list_other_changed_files(room_files, room_bytes):  # non-PDF changes and del
 
 
 # Summarises page dimensions, for example "595x842 pt x 60".
+# In more detail: Makes page dimensions short enough to read in one line.
 def describe_page_sizes(sizes):  # text such as "595x842 pt x 60"
     return ", ".join(
         f"{width}x{height} pt x {count}"
@@ -2108,6 +2735,8 @@ def describe_page_sizes(sizes):  # text such as "595x842 pt x 60"
 
 # Cheap check before the PDF library is used: the file must not be empty and must have a
 # %PDF- header near the start. Returns (verdict, reason).
+# What it does and why: A quick check for an empty file or a missing PDF header.
+# Files used or changed: reads the first 1024 bytes.
 def validate_pdf_before_opening(
     path,
 ):  # quick checks on the raw bytes: (verdict, reason)
@@ -2125,6 +2754,9 @@ def validate_pdf_before_opening(
 
 # Runs inspect_pdf_file in a helper process and logs the outcome. If the check itself
 # fails, the verdict is 2, which never causes deletion.
+# What it does and why: Reports whether a PDF is good, damaged, flawed or could not
+#   be checked.
+# Files used or changed: reads the copy being checked.
 def validate_source_pdf(path, label):  # check and log a PDF
     status, result = run_in_worker_process(
         f"check {label}",
@@ -2168,6 +2800,10 @@ def validate_source_pdf(path, label):  # check and log a PDF
 # Deals with a PDF that failed a check. Unchecked files are kept and skipped. Damaged
 # files are deleted when DELETE_INVALID_PDFS is true, unless they are links, changed or in
 # use.
+# What it does and why: Decides what happens to a PDF that failed its check: keep
+#   and skip it, or delete it if proven damaged.
+# Files used or changed: MAY DELETE the damaged PDF from disk when
+#   DELETE_INVALID_PDFS is true.
 def handle_invalid_pdf(path, signature, verdict):  # delete or skip a bad PDF
     if verdict == 2:  # could not be checked, for example too little memory
         runtime_state.skipped_pdfs[path] = signature
@@ -2202,6 +2838,9 @@ def handle_invalid_pdf(path, signature, verdict):  # delete or skip a bad PDF
 
 # Compares the number of text characters and a fingerprint of the text on every page,
 # before and after compression. Spaces and line breaks are ignored.
+# What it does and why: Confirms that no page lost or changed text during
+#   compression.
+# Files used or changed: uses results already read.
 def compare_page_text(before, after, label):  # True if every page kept its text
     changed = 0
     for number, (old, new) in enumerate(zip(before, after), 1):
@@ -2224,6 +2863,8 @@ def compare_page_text(before, after, label):  # True if every page kept its text
 
 # Logs each page's estimated size before and after compression, then how the whole file
 # splits into page data and everything else.
+# What it does and why: Shows where space was saved, page by page.
+# Files used or changed: uses results already read.
 def log_page_sizes(label, before, after, original_size, new_size, used):
     if not before or len(before) != len(after):
         write_log_message("INFO", f"Page sizes of '{label}' could not be measured")
@@ -2256,6 +2897,8 @@ def log_page_sizes(label, before, after, original_size, new_size, used):
 
 
 # Logs what was found inside a PDF before compression.
+# What it does and why: Lists what was found inside a PDF before compression.
+# Files used or changed: uses results already read.
 def log_inventory(label, content):  # what is inside, before compression
     for name, value in content["document"].items():
         write_log_message("INFO", f"CONTENT '{label}' {name}: {value or 'none'}")
@@ -2274,6 +2917,9 @@ def log_inventory(label, content):  # what is inside, before compression
 # drawing count, links, comments, form fields, listed properties, bookmarks or
 # attachments fails, as does a visible change in the snapshot. It cannot detect slight
 # blurring.
+# What it does and why: Confirms words, pictures, links, forms, bookmarks and
+#   appearance still match.
+# Files used or changed: uses results already read.
 def compare_content(before, after, label):  # True if nothing is missing or changed
     if not before or not after or len(before["pages"]) != len(after["pages"]):
         write_log_message(
@@ -2325,6 +2971,9 @@ def compare_content(before, after, label):  # True if nothing is missing or chan
 # Makes and checks a compressed copy, retrying after failures. Returns 0 for a good
 # copy, 1 when every attempt gave a bad copy, 2 when time or memory ran out, and 3 when
 # the copy lost or changed content, so the original must be used.
+# What it does and why: Tries compression several times and accepts only a copy that
+#   passes every check.
+# Files used or changed: writes and removes output.pdf in .git/auto-sync-tmp.
 def compress_with_retries(source_path, output_path, source, label):  # 0, 1, 2 or 3
     stopped = False  # True once any attempt ran out of time or memory
     delay = get_first_retry_delay()
@@ -2340,6 +2989,7 @@ def compress_with_retries(source_path, output_path, source, label):  # 0, 1, 2 o
             configuration.PDF_IMAGE_QUALITY,
         )  # compress in a worker
         if status == "ok":
+            log_step(label, "verifying the smaller copy of")
             copy = validate_source_pdf(output_path, f"{label} compressed")
             if copy["verdict"] == 0 and copy["sizes"] == source["sizes"]:
                 source["copy_bytes"] = copy["bytes"]  # for the size report
@@ -2375,6 +3025,8 @@ def compress_with_retries(source_path, output_path, source, label):  # 0, 1, 2 o
 
 
 # Waits until a file or folder is really written to the disk.
+# What it does and why: Waits until data is safely on the disk before relying on it.
+# Files used or changed: the file or folder given.
 def flush_to_disk(path):
     if sys.platform == "win32":
         if os.path.isdir(path):
@@ -2392,10 +3044,14 @@ def flush_to_disk(path):
 # byte, confirms the original is unchanged and then renames the copy over it. On the
 # same filesystem the rename is a single step, so a crash leaves either the old or the
 # new file.
+# What it does and why: Swaps your original PDF for the checked smaller copy.
+# Files used or changed: REPLACES the original PDF through a temporary file in
+#   .git/auto-sync-tmp.
 def replace_original_atomically(
     compressed_path, target_path, expected_signature
 ):  # one rename
     staging_path = ""  # not created yet
+    log_step(target_path, "replacing the original of")
     try:  # leave the original alone on errors
         handle, staging_path = tempfile.mkstemp(
             prefix="replace.", dir=runtime_state.staging_directory
@@ -2450,6 +3106,9 @@ def replace_original_atomically(
 
 # Compresses a blank one-page PDF. If even that fails, the library or system is at fault
 # and the script stops before deleting anything.
+# What it does and why: Tries a blank PDF to see whether the library itself is
+#   broken before blaming your file.
+# Files used or changed: creates and removes temporary files.
 def test_compressor():  # prove the library works before deleting
     write_log_message(
         "DEBUG",
@@ -2459,6 +3118,8 @@ def test_compressor():  # prove the library works before deleting
         compress_blank_pdf(folder)
 
 
+# In more detail: A blank page is the simplest possible input, so a failure here
+#   points at the library and not at your files.
 def compress_blank_pdf(folder):
     source_path = os.path.join(folder, "selftest.pdf")
     with git_lock, pymupdf.open() as document:  # PyMuPDF is not thread safe
@@ -2481,11 +3142,18 @@ def compress_blank_pdf(folder):
 # compression, verification, replacement and staging. It decides whether the file is
 # compressed, kept as it is, skipped or deleted. A failed compression never deletes a
 # file while a memory limit is active.
+# What it does and why: Gives one PDF its own scratch folder and removes it
+#   afterwards.
+# Files used or changed: a folder in .git/auto-sync-tmp.
 def compress_and_stage_pdf(path, position):  # process one PDF
     with tempfile.TemporaryDirectory(dir=runtime_state.work_directory) as folder:
         process_pdf_in_folder(path, position, folder)  # the folder is then removed
 
 
+# What it does and why: Takes one PDF through checking, compression, verification
+#   and staging.
+# Files used or changed: reads your PDF; may replace or delete it; stages it in
+#   .git/index.
 def process_pdf_in_folder(path, position, job_directory):
     input_path = os.path.join(job_directory, "input.pdf")  # private copy
     output_path = os.path.join(job_directory, "output.pdf")  # result
@@ -2505,6 +3173,7 @@ def process_pdf_in_folder(path, position, job_directory):
             "DEBUG",
             f"Making a private copy of '{path}' to work on; the original is not touched yet",
         )
+        log_step(path, "copying")
         shutil.copyfile(path, input_path)  # never read the live file
         if (
             not filecmp.cmp(path, input_path, shallow=False)
@@ -2514,6 +3183,7 @@ def process_pdf_in_folder(path, position, job_directory):
                 "WARN", f"'{path}' changed while being copied; it will be handled later"
             )
             return
+        log_step(path, "checking for damage")
         source = validate_source_pdf(input_path, path)  # full check
         if source["verdict"] == 3:  # keep the exact original: no compression
             if get_file_signature(path) != signature:
@@ -2552,6 +3222,7 @@ def process_pdf_in_folder(path, position, job_directory):
             )
         if "content" in source:
             log_inventory(path, source["content"])
+        log_step(path, "compressing")
         result = compress_with_retries(input_path, output_path, source, path)
         if get_file_signature(path) != signature:  # changed meanwhile
             write_log_message(
@@ -2632,12 +3303,15 @@ def process_pdf_in_folder(path, position, job_directory):
 
 
 # Location of the saved list, inside the Git folder so that it is never committed.
+# In more detail: The list lives inside .git, so it is never committed or uploaded.
 def get_memory_list_path():  # inside .git, so it is never committed
     return os.path.join(runtime_state.repository.controldir(), "auto-sync-memory.json")
 
 
 # Reads the saved list of PDFs that need more memory. A missing or unreadable file gives
 # an empty list.
+# What it does and why: Reads which PDFs earlier needed more memory.
+# Files used or changed: reads .git/auto-sync-memory.json.
 def load_memory_list():  # path -> {"tried_mb", "bytes"}
     try:
         with open(get_memory_list_path()) as list_file:
@@ -2651,6 +3325,8 @@ def load_memory_list():  # path -> {"tried_mb", "bytes"}
 
 # Writes the list to a new file and renames it over the old one. A failure is only
 # logged.
+# What it does and why: Saves which PDFs need more memory, for the next run.
+# Files used or changed: writes .git/auto-sync-memory.json.
 def save_memory_list(entries):  # a failure only affects this report
     temporary_path = get_memory_list_path() + ".new"
     try:
@@ -2663,6 +3339,8 @@ def save_memory_list(entries):  # a failure only affects this report
 
 # Builds the log text for one entry. The limit that failed is a lower bound, and the
 # suggested value is simply double it.
+# In more detail: The suggested limit is only a starting point, because the true
+#   need is unknown.
 def describe_memory_need(path, entry):
     tried = entry["tried_mb"]
     return (
@@ -2673,6 +3351,8 @@ def describe_memory_need(path, entry):
 
 # After one PDF has been processed, adds it to the list if it was skipped for lack of
 # memory, or removes it once it succeeds.
+# What it does and why: Adds or removes a PDF from the needs-more-memory list.
+# Files used or changed: reads and writes .git/auto-sync-memory.json.
 @with_git_lock
 def update_memory_list(path):  # after one PDF was processed
     entries = load_memory_list()
@@ -2699,6 +3379,8 @@ def update_memory_list(path):  # after one PDF was processed
 
 
 # Shows the list at every start and forgets entries whose files no longer exist.
+# What it does and why: Shows PDFs still waiting for more memory.
+# Files used or changed: reads and may rewrite .git/auto-sync-memory.json.
 def log_memory_list():  # shown at every start
     saved = load_memory_list()
     entries = {path: entry for path, entry in saved.items() if os.path.isfile(path)}
@@ -2719,6 +3401,7 @@ def log_memory_list():  # shown at every start
 
 
 # Prepares one scan worker: Ctrl+C is left to the main process.
+# In more detail: Prepares a helper process of the empty-page check.
 def start_blank_worker():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     sys.stdout.reconfigure(errors="backslashreplace")
@@ -2726,6 +3409,8 @@ def start_blank_worker():
 
 
 # Draws every page of one PDF. Returns (path, empty page numbers, error text).
+# What it does and why: Looks for pages with nothing visible in one PDF.
+# Files used or changed: reads that PDF only.
 def find_blank_pages(path):
     try:
         with pymupdf.open(path, filetype="pdf") as document:
@@ -2746,6 +3431,9 @@ def find_blank_pages(path):
 
 # Checks new and changed PDFs for empty pages, several at once. Results are saved in .git, so
 # later starts skip unchanged files. It only reports.
+# What it does and why: Draws every page of new or changed PDFs and reports empty
+#   ones; it only reports.
+# Files used or changed: reads those PDFs; writes .git/auto-sync-blank.json.
 def scan_for_blank_pages(root):
     cache_path = os.path.join(
         runtime_state.repository.controldir(), "auto-sync-blank.json"
@@ -2838,6 +3526,8 @@ def scan_for_blank_pages(root):
 
 
 # Returns the staged file count, staged bytes and seconds since the last push.
+# In more detail: The three figures that decide when to commit: file count, size and
+#   time.
 def get_batch_figures():  # (staged files, staged bytes, seconds since last push)
     return (
         count_staged_files(),
@@ -2847,6 +3537,9 @@ def get_batch_figures():  # (staged files, staged bytes, seconds since last push
 
 
 # True as soon as any one push limit is reached: number of files, size or time.
+# What it does and why: Decides whether the file count, size or time limit means it
+#   is time to commit.
+# Files used or changed: none.
 def is_batch_ready(files, size, age):  # has a push limit been reached?
     if (
         files < configuration.MAX_BATCH_SIZE
@@ -2867,6 +3560,8 @@ def is_batch_ready(files, size, age):  # has a push limit been reached?
 
 
 # Stages the other changes that fit in the current batch.
+# What it does and why: Stages non-PDF changes and deletions as they are.
+# Files used or changed: changes .git/index.
 @with_git_lock
 def stage_other_changed_files():  # stage everything else
     room = configuration.MAX_BATCH_SIZE - count_staged_files() - len(jobs)
@@ -2889,6 +3584,8 @@ def stage_other_changed_files():  # stage everything else
 # and if that is empty, the script asks in the terminal. New values are saved in this repository's .git/config only, so the global
 # Git settings stay as they are. Without a terminal (for example as a service) there
 # is nobody to ask, so the script stops and names the variable to set.
+# What it does and why: Makes sure commits have an author name and email.
+# Files used or changed: may change .git/config.
 def ensure_identity():
     for key, variable, question in (
         ("name", "GIT_USER_NAME", "Your name for Git commits: "),
@@ -2919,6 +3616,7 @@ def ensure_identity():
 
 # Returns the author text "Name <email>" from the Git configuration and stops if either
 # is missing.
+# In more detail: Git requires an author name and email on every commit.
 def get_identity():  # "Name <email>" from the Git configuration
     name = get_config_value((b"user",), b"name")
     email = get_config_value((b"user",), b"email")
@@ -2928,6 +3626,9 @@ def get_identity():  # "Name <email>" from the Git configuration
 
 
 # Commits everything staged, with a message giving the file count and the UTC time.
+# What it does and why: Records all staged changes as one commit on this computer;
+#   nothing is uploaded yet.
+# Files used or changed: writes Git objects and moves the branch in .git.
 @with_git_lock
 def commit_staged_batch():  # record the batch
     paths = get_paths_with_status(STAGED_ANY)  # staged files
@@ -2952,6 +3653,8 @@ def commit_staged_batch():  # record the batch
 
 
 # Returns every file of a commit as path -> (mode, object id).
+# In more detail: Lists the files a commit contains, to find what changed between
+#   two commits.
 def get_tree_files(commit_id):  # path -> (mode, object id) of one commit
     store = runtime_state.repository.object_store
     tree = runtime_state.repository[commit_id].tree
@@ -2961,6 +3664,9 @@ def get_tree_files(commit_id):  # path -> (mode, object id) of one commit
 # Re-creates one local commit on top of a newer one, file by file. It stops if both
 # sides changed the same file differently. The tree must be written with the
 # repository's object format.
+# What it does and why: Rebuilds one local commit on a newer base and stops on a
+#   conflict.
+# Files used or changed: writes Git objects in .git.
 def replay_commit(commit_id, tip):  # the commit's changes on top of tip
     repository = runtime_state.repository
     original = repository[commit_id]
@@ -2998,6 +3704,9 @@ def replay_commit(commit_id, tip):  # the commit's changes on top of tip
 
 # Makes the folder and index match the rebased commit. It first refuses to continue if
 # an incoming change would overwrite uncommitted work.
+# What it does and why: Brings your folder in line with downloaded commits without
+#   overwriting uncommitted work.
+# Files used or changed: may write or delete working files and .git/index.
 def update_working_files(old_id, new_id):  # like a checkout that never loses edits
     repository = runtime_state.repository
     old, new = get_tree_files(old_id), get_tree_files(new_id)
@@ -3037,6 +3746,8 @@ def update_working_files(old_id, new_id):  # like a checkout that never loses ed
 
 # Replays unpushed local commits, oldest first, on top of new remote commits. Local
 # merge commits are not supported.
+# What it does and why: Re-applies your local commits on top of newer remote ones.
+# Files used or changed: changes .git and possibly working files.
 @with_git_lock
 def rebase_onto_upstream():  # replay local commits on the remote ones
     repository = runtime_state.repository
@@ -3078,6 +3789,8 @@ PING_HOSTS = ("1.1.1.1", "8.8.8.8")
 
 # Sends one ICMP echo request without the external ping program. If that gives no reply
 # (not permitted, or ICMP is filtered), a TCP connection to port 53 is tried.
+# What it does and why: Contacts one well-known address to test the connection.
+# Files used or changed: none.
 def ping_host(host):
     try:
         with socket.socket(
@@ -3099,6 +3812,9 @@ def ping_host(host):
 
 
 # Online means at least one of the two hosts answers.
+# What it does and why: Tests the internet connection; compression continues even
+#   without it.
+# Files used or changed: none.
 def check_internet():
     answers = []
     for host in PING_HOSTS:
@@ -3121,6 +3837,8 @@ def check_internet():
         wake_pusher.set()
 
 
+# What it does and why: Repeats the internet check in the background.
+# Files used or changed: none.
 def watch_internet():  # background thread
     while not stopping.wait(configuration.PING_INTERVAL_SECONDS):
         check_internet()
@@ -3131,6 +3849,8 @@ def watch_internet():  # background thread
 
 # Returns the oldest commit that is not on the remote, with the files it changes, or
 # None when everything is pushed.
+# What it does and why: Finds the next commit that still has to be uploaded.
+# Files used or changed: reads .git.
 @with_git_lock
 def get_oldest_unpushed_commit():
     repository = runtime_state.repository
@@ -3151,11 +3871,16 @@ def get_oldest_unpushed_commit():
 
 # Fetches, rebases if needed and pushes only the oldest unpushed commit. Returns False
 # if a network job fails.
+# What it does and why: Downloads remote changes, then uploads the oldest waiting
+#   commit.
+# Files used or changed: changes .git; may update working files with incoming
+#   changes.
 def push_oldest_commit():
     root = runtime_state.repository.path
     upstream = get_upstream_branch()
     timeout = configuration.GIT_NETWORK_TIMEOUT_SECONDS
     if not getattr(thread_local, "remote_tested", False):
+        write_log_message("INFO", "UPLOAD: connecting to the remote to test the login")
         status, value = run_in_worker_process(
             "list remote", timeout, list_remote, root, upstream.url, get_ssh_settings()
         )
@@ -3167,6 +3892,7 @@ def push_oldest_commit():
                 "(SHA-1 and SHA-256). Use a remote with the same format."
             )
         thread_local.remote_tested = True
+    write_log_message("INFO", "UPLOAD: checking the remote for new commits")
     status, _ = run_in_worker_process(
         "fetch",
         timeout,
@@ -3218,6 +3944,9 @@ def push_oldest_commit():
 
 # Background thread: while online, pushes queued commits, oldest first. After a failure
 # it waits longer each time; compression is not affected.
+# What it does and why: Uploads commits while compression carries on, waiting longer
+#   after each failure.
+# Files used or changed: as for push_oldest_commit.
 def push_in_background():
     delay, failures = get_first_retry_delay(), 0
     while not stopping.is_set():
@@ -3253,6 +3982,8 @@ background_threads = []
 
 
 # Runs a background thread body and hands any problem to the main thread.
+# What it does and why: Passes a background thread's failure to the main thread.
+# Files used or changed: none.
 def run_guarded(function, *arguments):
     try:
         function(*arguments)
@@ -3267,6 +3998,8 @@ def run_guarded(function, *arguments):
         wake_scheduler.set()
 
 
+# What it does and why: Starts work that runs alongside the main loop.
+# Files used or changed: none.
 def start_thread(name, function, *arguments):
     thread = threading.Thread(
         target=run_guarded, args=(function, *arguments), name=name, daemon=True
@@ -3277,10 +4010,24 @@ def start_thread(name, function, *arguments):
 
 
 # One PDF job. A memory failure among parallel jobs queues the PDF to run alone.
+# What it does and why: Runs one PDF job and schedules a solo retry if it ran out of
+#   memory.
+# Files used or changed: as for process_pdf_in_folder.
 def process_pdf(path, solo):
     thread_local.solo = solo
     thread_local.memory_failed_mb = None
-    compress_and_stage_pdf(path, f"[{threading.current_thread().name}]")
+    started = time.monotonic()
+    try:
+        compress_and_stage_pdf(path, f"[{threading.current_thread().name}]")
+    finally:
+        current_steps.pop(threading.current_thread().name, None)
+    with git_lock:
+        runtime_state.finished += 1
+    write_log_message(
+        "INFO",
+        f"FINISHED with '{path}' after {int(time.monotonic() - started)}s "
+        f"({runtime_state.finished} done, {len(waiting)} waiting in the queue)",
+    )
     failed = thread_local.memory_failed_mb is not None
     if failed and path in runtime_state.skipped_pdfs and not solo:
         if (
@@ -3296,6 +4043,8 @@ def process_pdf(path, solo):
 
 
 # Starts PDF jobs while there is a free worker and room in the batch. Never waits.
+# What it does and why: Gives ready PDFs to free workers while the batch has room.
+# Files used or changed: the queued PDFs.
 def start_pdf_jobs():
     for path, thread in list(jobs.items()):
         if not thread.is_alive():
@@ -3326,6 +4075,8 @@ def start_pdf_jobs():
 
 
 # Ends helper processes and threads, and makes sure none is writing the Git index.
+# What it does and why: Ends helper processes and threads before the script exits.
+# Files used or changed: none directly.
 def stop_background_work():
     stopping.set()
     wake_pusher.set()
@@ -3340,27 +4091,40 @@ def stop_background_work():
 
 # Performs all startup checks in order, pushes commits left over from an earlier run and
 # then loops until stopped: PDFs, other files, push limits, heartbeat, sleep.
+# What it does and why: Performs startup checks, then repeatedly compresses, stages
+#   and commits until stopped.
+# Files used or changed: the whole repository.
 def run_synchronization():  # startup and main loop
     apply_options()  # load settings
     if configuration.LOG_LEVEL_NUMBER == 1:
         start_detailed_logging()
+    elif configuration.LOG_LEVEL_NUMBER == 2:
+        sys.addaudithook(log_system_event)  # file actions only
     write_log_message(
         "INFO",
         "Auto git sync starting. Line format: date time [LEVEL] [process id] function: message. DEBUG=step detail, INFO=normal events, WARN=a problem, FATAL=the script stops, SUCCESS=push done",
     )  # first message
     acquire_single_instance_lock()  # one copy only
+    write_log_message("INFO", "STARTUP: Opening the Git repository")
     enter_repository_root()  # open the repository
     ensure_identity()  # fail or ask now, not at the first commit
+    write_log_message("INFO", "STARTUP: Preparing the temporary folder")
     prepare_temporary_directory()  # also removes old leftovers
+    write_log_message("INFO", "STARTUP: Checking the remote settings")
     verify_remote_access()  # test the login
     start_following_extra_logs()  # other logs
     log_all_options()  # show settings
+    write_log_message(
+        "INFO",
+        "STARTUP: Looking for new and changed files (can take a while in a large repository)",
+    )
     log_environment_report()  # show details
     verify_free_disk_space()  # disk check
     log_memory_list()  # PDFs an earlier run could not handle
     if configuration.CHECK_BLANK_PAGES_AT_START:
         write_log_message("INFO", "Checking new and changed PDFs for empty pages")
         scan_for_blank_pages(os.getcwd())
+    write_log_message("INFO", "STARTUP: Checking the internet connection")
     check_internet()
     write_log_message(
         "INFO",
@@ -3385,10 +4149,14 @@ def run_synchronization():  # startup and main loop
             commit_batch()  # commit now; the push thread uploads it
         log_heartbeat_if_due(*figures)  # status line
         log_overview(*figures)
+        log_progress()  # what the workers are doing
+        log_completion_status()  # anything left to do?
         wake_scheduler.wait(configuration.CHECK_INTERVAL_SECONDS)
 
 
 # Logs what every part of the script is doing right now.
+# What it does and why: Shows what each worker, the queue and the upload are doing.
+# Files used or changed: reads .git.
 @with_git_lock
 def log_overview(files, size, age):
     tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
@@ -3403,7 +4171,76 @@ def log_overview(files, size, age):
         write_log_message("DEBUG", f"OVERVIEW {thread.name} is working on '{path}'")
 
 
+# Says when there is nothing left to compress, and whether it has all been uploaded.
+# Printed when the situation changes, and repeated every HEARTBEAT_SECONDS.
+# What it does and why: Says whether anything is left to compress or upload.
+# Files used or changed: reads repository status.
+@with_git_lock
+def log_completion_status():
+    changed = get_paths_with_status(WORKTREE_CHANGED | WORKTREE_DELETED)
+    failed, to_compress, others, too_large = [], set(waiting), 0, 0
+    to_compress.update(path for path, thread in jobs.items() if thread.is_alive())
+    for path in changed:
+        signature = get_file_signature(path)
+        if is_pdf(path) and signature:
+            if runtime_state.skipped_pdfs.get(path) == signature:
+                failed.append(path)  # given up on until the file changes
+            else:
+                to_compress.add(path)
+        elif signature and signature[1] > configuration.GITHUB_MAX_FILE_BYTES:
+            too_large += 1
+        else:
+            others += 1  # other changes and deletions not staged yet
+    if to_compress:
+        runtime_state.status_message = None  # still busy
+        return
+    staged = count_staged_files()
+    tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
+    unpushed = count_commits(runtime_state.repository.head(), tracking)
+    level = "INFO"
+    if staged or unpushed or others:
+        if not runtime_state.online:
+            reason = "there is no internet"
+        elif unpushed:
+            reason = "the upload is in progress or about to be retried"
+        else:
+            reason = "they are waiting for the next batch"
+        message = (
+            f"COMPRESSION COMPLETE, NOT UPLOADED YET: no files are left to compress. "
+            f"{staged} file(s) to commit, {others} change(s) to stage, "
+            f"{unpushed} commit(s) to push; {reason}"
+        )
+    else:
+        level = "SUCCESS"
+        message = (
+            "ALL DONE: there are no additional files left for compression and upload. "
+            "Waiting for new or changed files"
+        )
+    if failed or too_large or runtime_state.oversized:
+        level = "WARN"
+        message = message.replace("ALL DONE:", "NOTHING LEFT TO DO, WITH EXCEPTIONS:")
+        message += (
+            f". NOT uploaded: {len(failed)} PDF(s) that could not be processed "
+            f"{sorted(failed)[:5]}, {max(too_large, runtime_state.oversized)} file(s) too large"
+        )
+    now = get_current_time()
+    if (
+        message == runtime_state.status_message
+        and now - runtime_state.status_logged < configuration.HEARTBEAT_SECONDS
+    ):
+        return
+    runtime_state.status_message, runtime_state.status_logged = message, now
+    if staged and not unpushed:  # say when the batch goes out
+        left = configuration.MAX_SECONDS_BETWEEN_PUSHES - (
+            now - runtime_state.last_push
+        )
+        message += f" (commits in at most {format_duration(max(left, 0))})"
+    write_log_message(level, message)
+
+
 # Commits the staged batch on this computer and wakes the push thread.
+# What it does and why: Commits the staged batch and wakes the upload thread.
+# Files used or changed: changes .git.
 @with_git_lock
 def commit_batch():
     if count_staged_files():
@@ -3414,6 +4251,9 @@ def commit_batch():
 
 # Logs the exit code and final totals and removes the temporary folder, however the
 # script ends.
+# What it does and why: Stops background work and removes scratch files when the
+#   script ends.
+# Files used or changed: deletes .git/auto-sync-tmp.
 def clean_up(exit_code):  # runs however the script ends
     if not runtime_state.work_directory:  # nothing was started
         return  # done
@@ -3428,12 +4268,17 @@ def clean_up(exit_code):  # runs however the script ends
 
 
 # Signal handler for Ctrl+C and termination.
+# In more detail: Ctrl+C or a stop request is turned into an exception, so clean-up
+#   still happens.
 def raise_stop_signal(signal_number, frame):  # signal handler
     raise StopSignal()  # leave the main loop
 
 
 # Rejects command line arguments, installs the signal handlers, runs the script and
 # turns each kind of ending into an exit code.
+# What it does and why: Starts the script and turns each kind of ending into an exit
+#   code.
+# Files used or changed: none directly.
 def main():  # entry point
     if len(sys.argv) > 1:  # arguments given
         print(
