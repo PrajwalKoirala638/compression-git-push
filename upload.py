@@ -121,6 +121,7 @@ try:  # these packages are not part of Python
     import dulwich.client  # Git over SSH
     import paramiko  # SSH connections
     from dulwich import porcelain  # repository status
+    from dulwich.diff_tree import tree_changes  # differences between commits
     from dulwich.index import build_file_from_blob, commit_tree, index_entry_from_stat
     from dulwich.object_store import ObjectStoreGraphWalker, iter_tree_contents
     from dulwich.objects import Commit
@@ -2388,6 +2389,10 @@ def count_changed_squares(
     # Look at the page in small squares and measure how much dark ink each one holds
     # before and after.
     for row_start in range(0, image_height, INK_TILE):
+        band_start = row_start * image_width
+        band_end = min(row_start + INK_TILE, image_height) * image_width
+        if pixel_data[0][band_start:band_end] == pixel_data[1][band_start:band_end]:
+            continue  # this whole strip is unchanged
         for column_start in range(0, image_width, INK_TILE):
             ink_amounts = []
             for raw_data in pixel_data:
@@ -2421,7 +2426,9 @@ def count_changed_squares(
 # Lists what a person could miss after compression: words, pictures, drawings, links,
 # comments, form fields, bookmarks, attachments and the look of each page.
 # Files and resources involved: reads the PDF.
-def take_inventory(pdf_document):  # everything a person could miss after compression
+def take_inventory(
+    pdf_document, page_words
+):  # everything a person could miss after compression
     attached_files = []
     for item_name in pdf_document.embfile_names():
         raw_data = pdf_document.embfile_get(item_name)
@@ -2442,7 +2449,7 @@ def take_inventory(pdf_document):  # everything a person could miss after compre
         "attached files": attached_files,
     }
     page_details = []
-    for pdf_page in pdf_document:
+    for pdf_page, words in zip(pdf_document, page_words):
         page_snapshot = pdf_page.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY)
         page_pictures = []
         for page_image in pdf_page.get_image_info():
@@ -2456,11 +2463,7 @@ def take_inventory(pdf_document):  # everything a person could miss after compre
             )
         page_details.append(
             {
-                "words": dict(
-                    collections.Counter(
-                        word_entry[4] for word_entry in pdf_page.get_text("words")
-                    )
-                ),
+                "words": words,
                 "pictures": sorted(page_pictures),
                 "drawings": len(pdf_page.get_cdrawings()),
                 "links": sorted(
@@ -2481,7 +2484,7 @@ def take_inventory(pdf_document):  # everything a person could miss after compre
                     str((form_widget.field_name, form_widget.field_value))
                     for form_widget in pdf_page.widgets()
                 ),
-                "look": (page_snapshot.width, zlib.compress(page_snapshot.samples)),
+                "look": (page_snapshot.width, zlib.compress(page_snapshot.samples, 1)),
             }
         )
     return {"document": whole_document, "pages": page_details}
@@ -2501,14 +2504,9 @@ def measure_page_bytes(pdf_document):  # per page: (stored bytes, image bytes, i
     # Data shared by several pages is divided equally between them.
     referenced_objects, usage_counts, page_details = {}, collections.Counter(), []
     for pdf_page in pdf_document:
-        image_numbers = {
-            image_entry[0] for image_entry in pdf_page.get_images(full=True)
-        }
-        mask_numbers = {
-            image_entry[1]
-            for image_entry in pdf_page.get_images(full=True)
-            if image_entry[1]
-        }
+        page_images = pdf_page.get_images(full=True)
+        image_numbers = {image_entry[0] for image_entry in page_images}
+        mask_numbers = {image_entry[1] for image_entry in page_images if image_entry[1]}
         pending_items = [pdf_page.xref, *image_numbers, *mask_numbers]
         pending_items += [font_entry[0] for font_entry in pdf_page.get_fonts(full=True)]
         pending_items += [form_entry[0] for form_entry in pdf_page.get_xobjects()]
@@ -2539,14 +2537,18 @@ def measure_page_bytes(pdf_document):  # per page: (stored bytes, image bytes, i
         page_details.append(
             (objects_used_by_page, image_numbers | mask_numbers, len(image_numbers))
         )
-    stream_lengths = {
-        stored_object_number: (
-            len(pdf_document.xref_stream_raw(stored_object_number))
-            if pdf_document.xref_is_stream(stored_object_number)
-            else 0
-        )
-        for stored_object_number in usage_counts
-    }
+    stream_lengths = {}
+    for object_number in usage_counts:
+        length = 0
+        if pdf_document.xref_is_stream(object_number):
+            kind, value = pdf_document.xref_get_key(object_number, "Length")
+            # a length stored as a reference means the stream has to be read
+            length = (
+                int(value)
+                if kind == "int"
+                else len(pdf_document.xref_stream_raw(object_number))
+            )
+        stream_lengths[object_number] = length
     return [
         (
             round(
@@ -2617,6 +2619,8 @@ def inspect_pdf_file(
             return job_result  # keep the file
         collected_warnings = [pymupdf.TOOLS.mupdf_warnings()]  # warnings from opening
         first_error = ""  # why the first bad page is bad
+        page_words = []  # word counts of every readable page
+        decoded_objects = set()  # streams already decoded, not decoded twice
         total_amount = pdf_document.page_count
         # Read every page, even after finding a bad one, so that the log lists all
         # problem pages.
@@ -2629,9 +2633,20 @@ def inspect_pdf_file(
                     round(pdf_page.rect.height),
                 )
                 pdf_page.get_displaylist()  # parse the page content
+                # one text layout serves both the text check and the word list
+                text_page = pdf_page.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT)
                 text_content = "".join(
-                    pdf_page.get_text().split()
+                    pdf_page.get_text(textpage=text_page).split()
                 )  # ignore spaces and line breaks
+                page_words.append(
+                    dict(
+                        collections.Counter(
+                            word[4]
+                            for word in pdf_page.get_text("words", textpage=text_page)
+                        )
+                    )
+                )
+                del text_page
                 content_streams = set(pdf_page.get_contents())
                 content_streams.update(
                     page_image[0] for page_image in pdf_page.get_images(full=True)
@@ -2639,7 +2654,9 @@ def inspect_pdf_file(
                 for (
                     page_object_number
                 ) in content_streams:  # decode this page's own data
-                    pdf_document.xref_stream(page_object_number)
+                    if page_object_number not in decoded_objects:
+                        pdf_document.xref_stream(page_object_number)
+                        decoded_objects.add(page_object_number)
                 job_result["sizes"].append(size_in_bytes)
                 job_result["text"].append(
                     (
@@ -2690,7 +2707,10 @@ def inspect_pdf_file(
         )
         try:
             for object_number in range(1, pdf_document.xref_length()):  # every object
-                if pdf_document.xref_is_stream(object_number):  # it holds data
+                if (
+                    object_number not in decoded_objects
+                    and pdf_document.xref_is_stream(object_number)
+                ):
                     pdf_document.xref_stream(object_number)  # decode the data
         except MemoryError:
             raise
@@ -2730,7 +2750,7 @@ def inspect_pdf_file(
         else:  # nothing wrong
             job_result["verdict"] = 0  # valid
             try:  # a failure here never marks the file as damaged
-                job_result["content"] = take_inventory(pdf_document)
+                job_result["content"] = take_inventory(pdf_document, page_words)
             except MemoryError:
                 raise
             except Exception as caught_error:
@@ -3391,6 +3411,8 @@ def get_upstream_branch():  # current branch and where it is pushed
 def count_commits(
     included_commit, excluded_items
 ):  # commits reachable from one but not the other
+    if included_commit == excluded_items:
+        return 0  # nothing to walk through
     commit_walker = runtime_state.repository.get_walker(
         include=[included_commit], exclude=[excluded_items]
     )
@@ -3732,6 +3754,9 @@ def exclude_oversized_file(file_path):  # GitHub would refuse it
 # ---------------- Choosing files ----------------
 
 
+open_files_cache = [(float("-inf"), set())]  # (time of the scan, open paths)
+
+
 # Looks through the running processes for one that has this file open. Processes this
 # user may not inspect are skipped, so it cannot see everything.
 # What it does and why: Checks whether another program is using a file.
@@ -3741,6 +3766,9 @@ def exclude_oversized_file(file_path):  # GitHub would refuse it
 # Makes one list of every file that any program currently has open.
 # Files and resources involved: reads system figures.
 def list_open_files():  # every file any process has open
+    scanned_at, matching_items = open_files_cache[0]
+    if time.monotonic() - scanned_at < 2:
+        return matching_items
     matching_items = set()
     for running_process in psutil.process_iter():
         try:  # some cannot be inspected
@@ -3749,6 +3777,7 @@ def list_open_files():  # every file any process has open
             )
         except (psutil.Error, OSError):
             continue
+    open_files_cache[0] = (time.monotonic(), matching_items)
     return matching_items
 
 
@@ -5349,14 +5378,17 @@ def get_oldest_unpushed_commit():
     if list_entry is None:
         return None
     commit_id = list_entry.commit.get_id(git_repository.object_format)
-    previous_version = get_tree_files(list_entry.commit.parents[0])
-    updated_version = get_tree_files(commit_id)
-    return commit_id, [
-        changed_file_path
-        for changed_file_path in previous_version.keys() | updated_version.keys()
-        if previous_version.get(changed_file_path)
-        != updated_version.get(changed_file_path)
-    ]
+    # identical folders are skipped, so this does not list the whole repository
+    changed_paths = set()
+    for change in tree_changes(
+        git_repository.object_store,
+        git_repository[list_entry.commit.parents[0]].tree,
+        list_entry.commit.tree,
+    ):
+        changed_paths.update(
+            entry.path for entry in (change.old, change.new) if entry and entry.path
+        )
+    return commit_id, sorted(changed_paths)
 
 
 # Fetches, rebases if needed and pushes only the oldest unpushed commit. Returns False
@@ -5726,6 +5758,8 @@ def run_synchronization():  # startup and main loop
 # Files and resources involved: reads .git.
 @with_git_lock
 def log_overview(files_involved, size_in_bytes, age_seconds):
+    if not log.isEnabledFor(logging.DEBUG):
+        return
     tracking_reference = runtime_state.repository.refs[get_upstream_branch().tracking]
     log.debug(
         f"Cycle {runtime_state.cycle}: internet {'up' if runtime_state.online else 'down'}, {len(active_pdf_jobs)}/{script_settings.PDF_WORKERS} workers busy, {len(queued_pdf_paths)} queued, batch {files_involved} file(s) {format_bytes(size_in_bytes)} {age_seconds}s old, {count_commits(runtime_state.repository.head(), tracking_reference)} unpushed commit(s)"
