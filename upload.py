@@ -288,7 +288,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "LOG_LEVEL_NUMBER",
         "2",
         "level",
-        "1=DEBUG (everything), 2=INFO, 3=WARN, 4=FATAL",
+        "1=DEBUG (everything), 2=INFO, 3=WARNING, 4=CRITICAL",
     ),  # verbosity
     (
         "SSH_KEY_PATH",
@@ -309,15 +309,18 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "text",
         "Other log files to merge into this output",
     ),  # extra logs
+    ("LOG_EXPLAIN", "true", "boolean", "true = explain each step once"),
+    ("LOG_COLOR", "true", "boolean", "true = coloured levels on a terminal"),
+    (
+        "LOG_FILE",
+        "",
+        "text",
+        "Also append the log to this file (keep it outside the repository)",
+    ),
 )  # end of the option table
 
 IS_LINUX = sys.platform.startswith("linux")  # some features exist only there
 TESTED_DULWICH_VERSION = "1.2.22"  # the SHA-256 fixes rely on its internals
-LEVEL_NUMBERS = {
-    "DEBUG": 1,
-    "WARN": 3,
-    "FATAL": 4,
-}  # other level names count as INFO (2)
 MEMORY_PATTERN = re.compile(r"memory|alloc", re.IGNORECASE)  # ran short of memory
 DAMAGE_PATTERN = re.compile(  # warnings that show a PDF is damaged
     r"zlib error|format error|syntax error|premature end|unexpected eof|corrupt"  # broken content
@@ -326,7 +329,7 @@ DAMAGE_PATTERN = re.compile(  # warnings that show a PDF is damaged
 )  # end of the pattern
 
 script_settings = SimpleNamespace(
-    LOG_LEVEL_NUMBER=1
+    LOG_LEVEL_NUMBER=2
 )  # option values, filled at startup
 
 runtime_state = SimpleNamespace(  # values that change while the script runs
@@ -388,9 +391,8 @@ def with_git_lock(target_function):
         with git_lock:
             seconds_waited = time.monotonic() - wait_started_at
             if seconds_waited >= 1:
-                write_log_message(
-                    "DEBUG",
-                    f"{target_function.__name__} waited {seconds_waited:.1f}s for the repository",
+                log.debug(
+                    f"Lock wait: {target_function.__name__} waited {seconds_waited:.1f}s for the repository"
                 )
             return target_function(*positional_arguments, **keyword_arguments)
 
@@ -440,15 +442,6 @@ EXPLANATIONS = {
         ),
         "none directly",
     ),
-    "write_log_message": (
-        (
-            "Prints one log entry with the date, time, level and message, followed by "
-            "which function, thread and process wrote it. When the speaker changes, it "
-            "adds a plain explanation of what that part of the program does and which "
-            "files it touches. Passwords in web addresses are hidden."
-        ),
-        "none",
-    ),
     "hide_secrets": (
         (
             "Replaces the user name, password or token inside a web address with stars, "
@@ -487,13 +480,6 @@ EXPLANATIONS = {
             " you; ordinary reading stays in the detailed level."
         ),
         "none, it only reports",
-    ),
-    "emit": (
-        (
-            "Passes messages from the SSH and Git libraries into this script's log, "
-            "showing the repeated configuration messages only once."
-        ),
-        "none",
     ),
     "start_detailed_logging": (
         ("Switches on the very detailed tracing used at log level 1."),
@@ -1247,9 +1233,6 @@ EXPLANATIONS = {
 }
 
 
-log_lock = threading.RLock()  # keeps lines from different threads apart
-
-
 # Prints one log line: local time with milliseconds, level, process id, name of the
 # calling function, then the message. Messages below LOG_LEVEL_NUMBER are dropped.
 # caller_depth says how many stack frames up the function to be named is. A lock stops
@@ -1257,8 +1240,6 @@ log_lock = threading.RLock()  # keeps lines from different threads apart
 # In more detail: Every message goes through here, so all lines share one layout.
 #   Messages below the chosen level are dropped, passwords in web addresses are
 #   hidden and the plain-language explanation is added at the end.
-
-last_explained_function = [None]  # whose explanation was printed last
 
 
 #
@@ -1268,28 +1249,95 @@ last_explained_function = [None]  # whose explanation was printed last
 # explanation of what that part of the program does and which files it touches.
 # Passwords in web addresses are hidden.
 # Files and resources involved: none.
-def write_log_message(
-    log_level_name, log_message, caller_depth=1
-):  # print one log entry
-    if LEVEL_NUMBERS.get(log_level_name, 2) < script_settings.LOG_LEVEL_NUMBER:
+SUCCESS = 35  # between WARNING and ERROR, so it still shows at level 3
+logging.addLevelName(SUCCESS, "SUCCESS")
+log = logging.getLogger("auto-sync")
+LOG_LEVELS = {
+    1: logging.DEBUG,
+    2: logging.INFO,
+    3: logging.WARNING,
+    4: logging.CRITICAL,
+}
+
+
+# Adds who wrote the line, hides secrets, indents extra lines and colours the level.
+class LogFormatter(logging.Formatter):
+    COLORS = {"DEBUG": "2", "WARNING": "33", "CRITICAL": "1;31", "SUCCESS": "32"}
+
+    def __init__(self, use_color):
+        super().__init__(
+            "%(asctime)s %(levelname)-8s %(who)-8s %(message)s", "%Y-%m-%d %H:%M:%S"
+        )
+        self.use_color = use_color
+
+    def format(self, log_record):
+        log_record = logging.makeLogRecord(log_record.__dict__)  # keep handlers apart
+        if multiprocessing.parent_process() is not None:
+            log_record.who = f"helper-{os.getpid()}"
+        elif log_record.threadName == "MainThread":
+            log_record.who = "main"
+        else:
+            log_record.who = log_record.threadName
+        text = hide_secrets(super().format(log_record))
+        text = text.replace("\n", "\n" + " " * 38)
+        color = self.COLORS.get(log_record.levelname)
+        if self.use_color and color:
+            name = f"{log_record.levelname:<8}"
+            text = text.replace(name, f"\033[{color}m{name}\033[0m", 1)
+        return text
+
+
+# Adds a plain explanation the first time each function of this script logs.
+class ExplainFilter(logging.Filter):
+    explained = set()
+
+    def filter(self, log_record):
+        name = log_record.funcName
+        if (
+            log_record.name == log.name
+            and name in EXPLANATIONS
+            and name not in self.explained
+            and os.environ.get("LOG_EXPLAIN", "true").lower() == "true"
+        ):
+            self.explained.add(name)
+            explanation, files = EXPLANATIONS[name]
+            log_record.msg = (
+                f"{log_record.getMessage()}\nAbout this step: {explanation}\n"
+                f"Files involved: {files}."
+            )
+            log_record.args = None
+        return True
+
+
+# Creates the console handler and the optional LOG_FILE handler once, then sets the level.
+def setup_logging(level_number):
+    log.setLevel(LOG_LEVELS[level_number])
+    if log.handlers:
         return
-    with log_lock:  # one thread at a time
-        function_name = sys._getframe(caller_depth).f_code.co_name
-        log_line = (
-            f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{log_level_name}] {log_message}"
-        )
-        source_details = (
-            f"    (from {function_name}, {threading.current_thread().name}, "
-            f"process {os.getpid()})"
-        )
-        # Explain once per group of lines: a long run of page by page messages
-        # from one function does not need the same paragraph under every line.
-        speaker = (function_name, threading.current_thread().name)
-        if function_name in EXPLANATIONS and speaker != last_explained_function[0]:
-            last_explained_function[0] = speaker
-            explanation_text, files_involved = EXPLANATIONS[function_name]
-            source_details += f"\n    What is happening: {explanation_text}\n    Files involved: {files_involved}."
-        print(hide_secrets(f"{log_line}\n{source_details}"), flush=True)
+    log.propagate = False
+    log.addFilter(ExplainFilter())
+    console = logging.StreamHandler(sys.stdout)
+    use_color = (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.environ.get("LOG_COLOR", "true").lower() == "true"
+        and (sys.platform != "win32" or "WT_SESSION" in os.environ)
+    )
+    console.setFormatter(LogFormatter(use_color))
+    log.addHandler(console)
+    log_path = os.environ.get("LOG_FILE", "")
+    if log_path:
+        try:
+            file_handler = logging.FileHandler(
+                os.path.abspath(os.path.expanduser(log_path)),
+                encoding="utf-8",
+                errors="backslashreplace",
+            )
+        except OSError as caught_error:
+            log.warning(f"Cannot open LOG_FILE '{log_path}': {caught_error}")
+        else:
+            file_handler.setFormatter(LogFormatter(False))
+            log.addHandler(file_handler)
 
 
 # ---------------- Detailed logging ----------------
@@ -1297,12 +1345,13 @@ def write_log_message(
 # Small functions called so often that tracing them would bury everything else.
 UNTRACED_FUNCTIONS = {
     "describe_file",
-    "write_log_message",
+    "format",
+    "filter",
+    "setup_logging",
     "write_decision_message",
     "log_function_call",
     "log_system_event",
     "hide_secrets",
-    "emit",
     "run_while_holding_git_lock",
     "is_pdf",
     "format_bytes",
@@ -1415,7 +1464,7 @@ def log_function_call(stack_frame, event_name, returned_value):
         log_text = (
             f"{event_name} (values cannot be shown: {type(caught_error).__name__})"
         )
-    write_log_message("DEBUG", log_text, caller_depth=2)
+    log.debug(log_text, stacklevel=2)
 
 
 # Explains what a file is for, judging by where it is.
@@ -1463,9 +1512,9 @@ def log_system_event(event_name, positional_arguments):
         ):
             return  # the program's own files and system figures
         is_writing = any(mode_letter in file_mode for mode_letter in "wax+")
-        log_level_name = "DEBUG" if not is_writing or ".git" in file_path else "INFO"
-        action_name = "OPENING TO WRITE" if is_writing else "OPENING TO READ"
-        write_log_message(
+        log_level_name = logging.DEBUG
+        action_name = "Opening to write" if is_writing else "Opening to read"
+        log.log(
             log_level_name, f"{action_name} '{file_path}' ({describe_file(file_path)})"
         )
     elif event_name in LOGGED_EVENTS:
@@ -1476,7 +1525,7 @@ def log_system_event(event_name, positional_arguments):
             else positional_arguments
         )
         text_content = f"{event_name}: {', '.join(map(repr, shown_text))}"
-        log_level_name = "DEBUG"
+        log_level_name = logging.DEBUG
         if event_name in ("os.remove", "os.rename", "shutil.move", "shutil.copyfile"):
             first_argument = (
                 os.fsdecode(shown_text[0])
@@ -1484,27 +1533,20 @@ def log_system_event(event_name, positional_arguments):
                 else ""
             )
             text_content += f" ({describe_file(first_argument)})"
-            log_level_name = "INFO"
-        write_log_message(log_level_name, f"FILE OR NETWORK ACTION {text_content}")
+            log_level_name = logging.DEBUG  # deletions of PDFs have their own messages
+        log.log(log_level_name, f"File or network action: {text_content}")
 
 
-# Sends the messages of Paramiko (SSH) and Dulwich (Git) to the console.
-class ConsoleLogHandler(logging.Handler):
+# Dulwich repeats the same configuration lines thousands of times: show each once.
+class RepeatFilter(logging.Filter):
     seen = set()
 
-    #
-    # IN DETAIL:
-    # Passes messages from the SSH and Git libraries into this script's log, showing the
-    # repeated configuration messages only once.
-    # Files and resources involved: none.
-    def emit(self, log_record):
-        log_text = f"{log_record.name}: {log_record.getMessage()}"
-        # Dulwich repeats the same configuration lines thousands of times: show once
-        if log_record.name == "dulwich.config":
-            if log_text in self.seen:
-                return
-            self.seen.add(log_text)
-        write_log_message("DEBUG", log_text)
+    def filter(self, log_record):
+        text = log_record.getMessage()
+        if text in self.seen:
+            return False
+        self.seen.add(text)
+        return True
 
 
 # Turns on the detailed logging in this process. Called in the main process and in
@@ -1517,11 +1559,12 @@ class ConsoleLogHandler(logging.Handler):
 # Switches on the very detailed tracing used at log level 1.
 # Files and resources involved: none.
 def start_detailed_logging():
-    log_handler = ConsoleLogHandler()
+    logging.getLogger("dulwich.config").addFilter(RepeatFilter())
     for item_name in ("paramiko", "dulwich"):
         library_logger = logging.getLogger(item_name)
         library_logger.setLevel(logging.DEBUG)
-        library_logger.addHandler(log_handler)
+        for log_handler in log.handlers:
+            library_logger.addHandler(log_handler)
     sys.addaudithook(log_system_event)
     threading.setprofile(log_function_call)  # threads started from now on
     sys.setprofile(log_function_call)  # this thread
@@ -1539,7 +1582,7 @@ def start_detailed_logging():
 def log_server_progress(raw_data):
     for text_line in raw_data.decode(errors="replace").replace("\r", "\n").splitlines():
         if text_line.strip():
-            write_log_message("DEBUG", f"server: {text_line.strip()}")
+            log.debug(f"Git server says: {text_line.strip()}")
 
 
 # Logs, at DEBUG level, why a file was accepted or passed over. It names the function
@@ -1561,18 +1604,18 @@ def write_decision_message(log_text):  # approve and deny messages
     # whether this exact decision has been shown before.
     message_without_numbers = re.sub(r"\d+", "", log_text)
     log_level_name = (
-        "DEBUG" if message_without_numbers in decisions_already_shown else "INFO"
+        logging.DEBUG
+        if message_without_numbers in decisions_already_shown
+        else logging.INFO
     )
     decisions_already_shown.add(message_without_numbers)
-    write_log_message(
-        log_level_name, log_text, caller_depth=2
-    )  # name the function that decided
+    log.log(log_level_name, log_text, stacklevel=2)  # name the function that decided
 
 
 # ---------------- Small helpers ----------------
 
 
-PROGRESS_SECONDS = 15  # how often to report progress while PDFs are being worked on
+PROGRESS_SECONDS = 60  # how often to report progress while PDFs are being worked on
 current_steps = {}  # worker name -> (path, what it is doing, when that began)
 
 
@@ -1592,7 +1635,7 @@ def log_step(file_path, step_description):
         step_description,
         time.monotonic(),
     )
-    write_log_message("INFO", f"NOW {step_description}: '{file_path}'")
+    log.info(f"PDF step started: {step_description} '{file_path}'")
 
 
 # Every PROGRESS_SECONDS, sums up what the workers are doing and what is still queued.
@@ -1611,19 +1654,14 @@ def log_progress():
     ):
         return
     runtime_state.progress_logged = current_time_seconds
-    write_log_message(
-        "INFO",
-        f"Compression is still running. I have finished {runtime_state.finished} PDF(s) "
-        f"since I started, I am working on {len(active_pdf_jobs)} right now, and {len(queued_pdf_paths)} "
-        "more are waiting in line. I may find more PDFs later.",
+    log.info(
+        f"PDF progress: {runtime_state.finished} finished, {len(active_pdf_jobs)} in progress, {len(queued_pdf_paths)} waiting"
     )
     for item_name, (file_path, step_description, step_started_at) in sorted(
         current_steps.copy().items()
     ):
-        write_log_message(
-            "INFO",
-            f"Worker {item_name} has been {step_description} '{file_path}' for "
-            f"{format_duration(int(current_time_seconds - step_started_at))}.",
+        log.info(
+            f"Worker {item_name}: {step_description} '{file_path}' for {format_duration(int(current_time_seconds - step_started_at))}"
         )
 
 
@@ -1753,10 +1791,8 @@ def decide_worker_count(job_description, megabytes_per_worker):
         else 1
     )
     worker_count = max(1, min(idle_cores, workers_that_fit, 8))
-    write_log_message(
-        "INFO",
-        f"Workers for {job_description}: {worker_count}. CPU cores {processor_cores}, {processor_busy_percent:.0f}% busy, "
-        f"{idle_cores} free; memory {free_megabytes} MB, enough for {workers_that_fit} at {megabytes_per_worker} MB each",
+    log.info(
+        f"Using {worker_count} worker(s) for {job_description} (CPU: {idle_cores} of {processor_cores} cores free, {processor_busy_percent:.0f}% busy; memory: {free_megabytes} MB free, {megabytes_per_worker} MB per worker)"
     )
     return worker_count
 
@@ -1921,10 +1957,9 @@ def calculate_checksum(raw_data):  # same number as the Unix "cksum" program
 # Explains which setting is wrong and stops before any work begins.
 # Files and resources involved: none.
 def report_option_error(log_text):  # show a configuration mistake
-    print(
-        f"upload.py: {log_text}. Fix that environment variable and run again.",
-        file=sys.stderr,
-    )  # explain
+    log.critical(
+        f"Invalid setting: {log_text}. Fix that environment variable and run again"
+    )
     sys.exit(2)  # wrong usage
 
 
@@ -1940,9 +1975,8 @@ def report_option_error(log_text):  # show a configuration mistake
 # values that make no sense.
 # Files and resources involved: none.
 def apply_options():  # load and check all settings
-    write_log_message(
-        "DEBUG",
-        "Reading settings. Each one comes from an environment variable if set, otherwise from its default",
+    log.debug(
+        "Reading settings from environment variables; unset ones use their defaults"
     )
     for (
         setting_name,
@@ -2006,8 +2040,8 @@ def apply_options():  # load and check all settings
 # Prints every setting used for this run, its default and what it means.
 # Files and resources involved: none.
 def log_all_options():  # show every setting
-    write_log_message(
-        "INFO", "===== OPTIONS (the settings used for this run) ====="
+    log.info(
+        "Settings in use (only changed settings are shown; use LOG_LEVEL_NUMBER=1 to see all)"
     )  # heading
     for (
         setting_name,
@@ -2018,11 +2052,11 @@ def log_all_options():  # show every setting
         setting_value = getattr(script_settings, setting_name)  # value in use
         if isinstance(setting_value, bool):
             setting_value = str(setting_value).lower()  # shown as true or false
-        write_log_message(
-            "INFO",
-            f"OPTION {setting_name}='{setting_value}' [default '{default_value}'{"; from environment" if setting_name in os.environ else ""}] {setting_description}",
+        log.log(
+            logging.INFO if setting_name in os.environ else logging.DEBUG,
+            f"Setting {setting_name}='{setting_value}' (default '{default_value}'): {setting_description}",
         )  # one line
-    write_log_message("INFO", "===== END OF OPTIONS =====")  # closing line
+    log.info("End of settings")  # closing line
 
 
 # ---------------- Network work (runs in a worker process) ----------------
@@ -2118,9 +2152,8 @@ class ParamikoVendor(dulwich.client.SSHVendor):  # SSH without the ssh program
             for entry_key in self.ssh_settings["private_keys"]
             if os.path.isfile(entry_key)
         ]
-        write_log_message(
-            "DEBUG",
-            f"Opening an SSH connection to {host}; private keys offered: {private_key_paths or 'none found'}. The server must already be listed in ~/.ssh/known_hosts",
+        log.debug(
+            f"SSH: connecting to {host}. Keys offered: {private_key_paths or 'none found'}. The host must be listed in ~/.ssh/known_hosts"
         )
         network_client.connect(
             host,
@@ -2254,9 +2287,8 @@ def fetch_remote(
         network_client, file_path = open_remote(
             git_repository, remote_url, ssh_settings
         )
-        write_log_message(
-            "DEBUG",
-            f"Fetching: asking the server for commits on {merge_reference.decode()} that are not here yet",
+        log.debug(
+            f"Fetch: asking the server for new commits on {merge_reference.decode()}"
         )
         job_result = network_client.fetch(
             file_path,
@@ -2292,9 +2324,8 @@ def push_remote(
         commit_id = commit_id or git_repository.head()
         # Dulwich 1.2.22 always writes a SHA-1 pack checksum unless told otherwise
         dulwich.client.DEFAULT_OBJECT_FORMAT = git_repository.object_format
-        write_log_message(
-            "DEBUG",
-            f"Pushing: uploading commit {commit_id.decode()[:7]} to {merge_reference.decode()} ({git_repository.object_format.name})",
+        log.debug(
+            f"Push: sending commit {commit_id.decode()[:7]} to {merge_reference.decode()} ({git_repository.object_format.name})"
         )
         job_result = network_client.send_pack(
             file_path,
@@ -2565,9 +2596,8 @@ def inspect_pdf_file(
         "bytes": [],  # per page: (stored bytes, image bytes, image count)
     }  # default answer
     log_label = log_label or file_path  # name shown in the log
-    write_log_message(
-        "DEBUG",
-        f"Checking '{log_label}': can it be opened, does every page parse, can all stored data be decoded",
+    log.debug(
+        f"Checking '{log_label}': opening it, reading every page and decoding stored data"
     )
     pymupdf.TOOLS.mupdf_display_errors(False)  # do not print library errors
     pymupdf.TOOLS.reset_mupdf_warnings()  # start with no warnings
@@ -2640,9 +2670,8 @@ def inspect_pdf_file(
                     if first_error.startswith(f"page {page_number + 1}:")
                     else "FLAWED"
                 )
-                write_log_message(
-                    "WARN",
-                    f"PAGE {word_entry} {page_location}: {'; '.join(found_problems)}",
+                log.warning(
+                    f"Page problem ({word_entry.strip().lower()}) in {page_location}: {'; '.join(found_problems)}"
                 )
             else:
                 extra_note = (
@@ -2650,16 +2679,14 @@ def inspect_pdf_file(
                     if library_warnings
                     else ""
                 )
-                write_log_message(
-                    "INFO",
-                    f"PAGE GOOD {page_location}: opens and parses, {size_in_bytes[0]}x{size_in_bytes[1]} pt, {len(text_content)} text characters{extra_note}",
+                log.debug(
+                    f"Page OK: {page_location}, {size_in_bytes[0]}x{size_in_bytes[1]} pt, {len(text_content)} text characters{extra_note}"
                 )
         if first_error:
             job_result.update(verdict=1, reason=f"unreadable content: {first_error}")
             return job_result
-        write_log_message(
-            "DEBUG",
-            f"All pages read; now decoding all {pdf_document.xref_length() - 1} internal objects of '{log_label}' (fonts, images, etc.)",
+        log.debug(
+            f"Decoding {pdf_document.xref_length() - 1} internal objects of '{log_label}'"
         )
         try:
             for object_number in range(1, pdf_document.xref_length()):  # every object
@@ -2681,9 +2708,8 @@ def inspect_pdf_file(
             filter(None, collected_warnings)
         )  # everything noticed
         stop_if_out_of_memory(library_warnings)
-        write_log_message(
-            "DEBUG",
-            f"PDF library warnings for '{log_label}': {library_warnings or 'none'}",
+        log.debug(
+            f"PDF library warnings for '{log_label}': {library_warnings or 'none'}"
         )
         if not job_result["sizes"]:  # nothing to show at all
             job_result.update(verdict=1, reason="no pages")  # damaged
@@ -2709,18 +2735,16 @@ def inspect_pdf_file(
                 raise
             except Exception as caught_error:
                 stop_if_out_of_memory(str(caught_error))
-                write_log_message(
-                    "WARN",
-                    f"Could not list the contents of '{log_label}': {caught_error}",
+                log.warning(
+                    f"Cannot list the contents of '{log_label}', so the smaller copy cannot be compared: {caught_error}"
                 )
             try:  # only for the log, so a failure changes nothing
                 job_result["bytes"] = measure_page_bytes(pdf_document)
             except MemoryError:
                 raise
             except Exception as caught_error:
-                write_log_message(
-                    "DEBUG",
-                    f"Could not measure page sizes of '{log_label}': {caught_error}",
+                log.debug(
+                    f"Cannot measure page sizes of '{log_label}' (only affects the size report): {caught_error}"
                 )
     return job_result  # hand back the findings
 
@@ -2747,9 +2771,8 @@ def compress_pdf(source_path, output_path, dots_per_inch, image_quality):  # who
         resolution_threshold = (
             dots_per_inch + dots_per_inch // 10
         )  # 10% above the target
-        write_log_message(
-            "DEBUG",
-            f"Step 1/3: shrinking color and gray images sharper than {resolution_threshold} dpi down to {dots_per_inch} dpi, JPEG quality {image_quality}",
+        log.debug(
+            f"Compress step 1/3: reducing colour and grey images above {resolution_threshold} dpi to {dots_per_inch} dpi (JPEG quality {image_quality})"
         )
         pdf_document.rewrite_images(
             dpi_threshold=resolution_threshold,
@@ -2757,9 +2780,7 @@ def compress_pdf(source_path, output_path, dots_per_inch, image_quality):  # who
             quality=image_quality,
             bitonal=False,
         )  # shrink color and gray images
-        write_log_message(
-            "DEBUG", "Step 2/3: shrinking very sharp black-and-white scans"
-        )
+        log.debug("Compress step 2/3: reducing very sharp black-and-white scans")
         if BITONAL_IMAGE_DPI:  # second pass for 1-bit images only
             pdf_document.rewrite_images(
                 dpi_threshold=BITONAL_IMAGE_DPI + BITONAL_IMAGE_DPI // 10,
@@ -2770,10 +2791,7 @@ def compress_pdf(source_path, output_path, dots_per_inch, image_quality):  # who
             )  # shrink very sharp black-and-white scans
         # Fonts are deliberately NOT trimmed (subset_fonts): that can leave the words
         # in place while the letters are no longer drawn, which gives empty pages.
-        write_log_message(
-            "DEBUG",
-            "Step 3/3: saving a new copy without unused data, with everything deflated",
-        )
+        log.debug("Compress step 3/3: saving the copy without unused data")
         pdf_document.save(
             output_path,
             garbage=4,
@@ -2782,9 +2800,8 @@ def compress_pdf(source_path, output_path, dots_per_inch, image_quality):  # who
             deflate_fonts=True,
             use_objstms=1,
         )  # drop unused data and deflate
-        write_log_message(
-            "DEBUG",
-            f"Compressed copy written: {format_bytes(os.path.getsize(output_path))}",
+        log.debug(
+            f"Compressed copy written ({format_bytes(os.path.getsize(output_path))})"
         )
 
 
@@ -2808,14 +2825,12 @@ def execute_in_worker(
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # the main process handles Ctrl+C
     script_settings.LOG_LEVEL_NUMBER = log_level  # same level as the main process
     sys.stdout.reconfigure(errors="backslashreplace")  # odd names must not crash
+    setup_logging(log_level)
     if log_level == 1:
         start_detailed_logging()
     elif log_level == 2:
         sys.addaudithook(log_system_event)
-    write_log_message(
-        "DEBUG",
-        f"Helper process started to run {target_function.__name__} (a separate process, so a crash or hang cannot stop the main script)",
-    )  # announce
+    log.debug(f"Helper process started for {target_function.__name__}")  # announce
     try:  # report every outcome
         limit_memory(memory_megabytes)
         result_pipe.send(
@@ -2830,10 +2845,7 @@ def execute_in_worker(
         result_pipe.send(
             ("error", f"{type(caught_error).__name__}: {caught_error}")
         )  # send the reason
-        write_log_message(
-            "DEBUG",
-            f"The helper process hit an error. Technical details:\n{traceback.format_exc()}",
-        )
+        log.debug("Helper process error details", exc_info=True)
     finally:  # in every case
         result_pipe.close()  # close the pipe
 
@@ -2862,10 +2874,8 @@ def wait_for_answer(log_label, receiving_pipe, worker_process, timeout_seconds):
             )
         except psutil.Error:
             memory_amount = "unknown"
-        write_log_message(
-            "INFO",
-            f"[{log_label}] still working after {int(time.monotonic() - started_at)}s "
-            f"(process {worker_process.pid}, memory in use: {memory_amount})",
+        log.debug(
+            f"Still working on '{log_label}' after {int(time.monotonic() - started_at)}s (process {worker_process.pid}, memory {memory_amount})"
         )
 
 
@@ -2884,17 +2894,15 @@ def wait_for_answer(log_label, receiving_pipe, worker_process, timeout_seconds):
 def run_in_worker_process(
     log_label, timeout_seconds, target_function, *positional_arguments
 ):  # returns (status, value)
-    write_log_message(
-        "DEBUG",
-        f"[{log_label}] starting this job in a helper process; it is stopped if it takes longer than {timeout_seconds}s",
+    log.debug(
+        f"Job '{log_label}': starting (time limit {format_duration(timeout_seconds)})"
     )  # announce
     started_at = get_current_time()  # start time
     memory_amount = 0  # network jobs are never limited
     if target_function in (inspect_pdf_file, compress_pdf):
         memory_amount = get_memory_budget_megabytes()
-        write_log_message(
-            "DEBUG",
-            f"[{log_label}] memory limit for this job: {f'{memory_amount} MB' if memory_amount else 'none'}",
+        log.debug(
+            f"Job '{log_label}': memory limit {f'{memory_amount} MB' if memory_amount else 'none'}"
         )
     process_context = multiprocessing.get_context(
         "spawn"
@@ -2915,10 +2923,7 @@ def run_in_worker_process(
         raise StopSignal()
     worker_process.start()  # run it
     sending_pipe.close()  # this side only receives
-    write_log_message(
-        "DEBUG",
-        f"[{log_label}] helper process {worker_process.pid} is running; waiting for its answer",
-    )
+    log.debug(f"Job '{log_label}': running in process {worker_process.pid}")
     try:  # always clean up the worker
         if not wait_for_answer(
             log_label, receiving_pipe, worker_process, timeout_seconds
@@ -2956,13 +2961,11 @@ def run_in_worker_process(
                 memory_amount or get_available_memory_megabytes()
             )
     if result_status != "ok":  # something went wrong
-        write_log_message(
-            "WARN",
-            f"[{log_label}] the job did NOT succeed ({result_status}): {current_value}",
+        log.warning(
+            f"Job '{log_label}' failed ({result_status}): {current_value}"
         )  # report it
-    write_log_message(
-        "DEBUG",
-        f"[{log_label}] job ended with result '{result_status}' after {get_current_time() - started_at}s",
+    log.debug(
+        f"Job '{log_label}': ended with '{result_status}' after {get_current_time() - started_at}s"
     )  # duration
     return result_status, current_value  # result for the caller
 
@@ -3053,10 +3056,8 @@ def get_next_retry_delay(retry_delay):  # following pause
 # by waiting.
 # Files and resources involved: none.
 def wait_before_retry(retry_delay):
-    write_log_message(
-        "INFO",
-        f"That did not work, so I will wait {format_duration(retry_delay)} and then try again. "
-        "Nothing is lost while I wait.",
+    log.info(
+        f"Retrying in {format_duration(retry_delay)}. No work is lost while waiting"
     )
     if shutdown_requested.wait(retry_delay):
         raise StopSignal()
@@ -3086,9 +3087,7 @@ def follow_log_file(file_path):  # print lines added to another log
             if text_content:  # something arrived
                 pending_text += text_content  # collect it
                 if pending_text.endswith("\n"):  # the line is complete
-                    write_log_message(
-                        "INFO", f"[line from {log_label}] {pending_text[:-1]}"
-                    )  # print it
+                    log.info(f"[{log_label}] {pending_text[:-1]}")  # print it
                     pending_text = ""  # start the next line
                 continue  # read more
             result_status = os.stat(file_path)  # check the file on disk
@@ -3123,10 +3122,7 @@ def start_following_extra_logs():  # start one reader per file
         for file_path in sorted(glob.glob(file_pattern)) or [
             file_pattern
         ]:  # expand wildcards
-            write_log_message(
-                "INFO",
-                f"Copying new lines of another program's log into this output: {file_path}",
-            )  # announce
+            log.info(f"Also showing new lines from log file '{file_path}'")  # announce
             threading.Thread(
                 target=follow_log_file, args=(file_path,), daemon=True
             ).start()  # background reader
@@ -3155,25 +3151,20 @@ def log_statistics():  # totals so far
     running_seconds = (
         get_current_time() - runtime_state.started if runtime_state.started else 0
     )  # running time
-    write_log_message(
-        "INFO",
-        f"STATS (totals since start): running for {format_duration(running_seconds)}, {runtime_state.cycle} check cycle(s)",
+    log.info(
+        f"Totals: running for {format_duration(running_seconds)}, {runtime_state.cycle} check cycle(s)"
     )  # time
-    write_log_message(
-        "INFO",
-        f"STATS: {runtime_state.compressed} PDF(s) made smaller, {runtime_state.kept} left at their original size",
+    log.info(
+        f"Totals: {runtime_state.compressed} PDF(s) compressed, {runtime_state.kept} kept at original size"
     )  # PDFs
-    write_log_message(
-        "INFO",
-        f"STATS: {runtime_state.oversized} PDF(s) too large for GitHub (not uploaded), {runtime_state.deleted} damaged PDF(s) deleted",
+    log.info(
+        f"Totals: {runtime_state.oversized} PDF(s) too large to upload, {runtime_state.deleted} damaged PDF(s) deleted"
     )  # problems
-    write_log_message(
-        "INFO",
-        f"STATS: PDFs took {format_bytes(runtime_state.bytes_before)} before and {format_bytes(runtime_state.bytes_after)} after compression; saved {format_bytes(saved_bytes)} ({saved_percent}%)",
+    log.info(
+        f"Totals: PDF size {format_bytes(runtime_state.bytes_before)} -> {format_bytes(runtime_state.bytes_after)}, saved {format_bytes(saved_bytes)} ({saved_percent}%)"
     )  # sizes
-    write_log_message(
-        "INFO",
-        f"STATS: {runtime_state.pushes} push(es) done, {runtime_state.files_pushed} file(s) and {format_bytes(runtime_state.bytes_pushed)} uploaded",
+    log.info(
+        f"Totals: {runtime_state.pushes} push(es), {runtime_state.files_pushed} file(s), {format_bytes(runtime_state.bytes_pushed)} uploaded"
     )  # uploads
 
 
@@ -3195,16 +3186,9 @@ def log_heartbeat_if_due(files_involved, size_in_bytes, age_seconds):
     ):
         return
     runtime_state.last_heartbeat = current_time_seconds
-    write_log_message(
-        "INFO",
-        f"I am still running. The next batch has {files_involved} of "
-        f"{script_settings.MAX_BATCH_SIZE} files ({format_bytes(size_in_bytes)} of "
-        f"{format_bytes(script_settings.MAX_BATCH_BYTES)}). The last batch was committed "
-        f"{format_duration(age_seconds)} ago, and a new one is committed after at most "
-        f"{format_duration(script_settings.MAX_SECONDS_BETWEEN_PUSHES)}. Free disk space "
-        f"here is {get_available_megabytes('.')} MB.",
+    log.info(
+        f"Running. Next batch: {files_involved}/{script_settings.MAX_BATCH_SIZE} files, {format_bytes(size_in_bytes)}/{format_bytes(script_settings.MAX_BATCH_BYTES)}. Last batch {format_duration(age_seconds)} ago (commit at least every {format_duration(script_settings.MAX_SECONDS_BETWEEN_PUSHES)}). Free disk: {get_available_megabytes('.')} MB"
     )
-    log_statistics()
 
 
 # ---------------- Startup checks ----------------
@@ -3246,10 +3230,7 @@ def acquire_single_instance_lock():  # one process per repository, no lock file
         os.fsencode(os.path.normcase(os.path.realpath(target_path)))
     )
     item_name = f"\0auto-sync-{checksum_value}"  # leading NUL: Linux abstract socket, not a file
-    write_log_message(
-        "DEBUG",
-        "Making sure no other copy of this script is already running on this repository",
-    )
+    log.debug("Checking that no other copy of this script is using this repository")
     if sys.platform == "win32":  # a named mutex, freed automatically when we exit
         runtime_state.lock_socket = kernel32.CreateMutexW(
             None, False, f"auto-sync-{checksum_value}"
@@ -3294,13 +3275,8 @@ def enter_repository_root():  # open the repository
     os.chdir(repository_root)  # paths are relative to it
     git_repository = Repo(repository_root)
     runtime_state.repository = git_repository
-    write_log_message(
-        "INFO",
-        f"Watching this repository for new, changed and deleted files: {repository_root}",
-    )
-    write_log_message(
-        "DEBUG", "Checking for unresolved conflicts, an unfinished rebase and Git LFS"
-    )
+    log.info(f"Watching repository: {repository_root}")
+    log.debug("Checking for merge conflicts, an unfinished rebase and Git LFS")
     if git_repository.open_index().has_conflicts():
         raise FatalError("The repository has unresolved conflicts.")
     if any(
@@ -3332,14 +3308,12 @@ def enter_repository_root():  # open the repository
 def prepare_temporary_directory():
     folder_path = os.path.join(runtime_state.repository.controldir(), "auto-sync-tmp")
     if os.path.lexists(folder_path):
-        write_log_message(
-            "INFO", f"Removing temporary files of an earlier run: {folder_path}"
-        )
+        log.info(f"Removing temporary files left by an earlier run: {folder_path}")
         shutil.rmtree(folder_path)
     os.makedirs(folder_path)
     remove_file(get_memory_list_path() + ".new")  # half-written list, if any
     runtime_state.work_directory = runtime_state.staging_directory = folder_path
-    write_log_message("INFO", f"Temporary files are kept in {folder_path}")
+    log.info(f"Temporary folder: {folder_path}")
 
 
 # Reads one value from the Git configuration and returns "" when it is not set.
@@ -3460,9 +3434,8 @@ def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
         if new_url != remote_url:
             git_config.set(config_section, entry_key, new_url.encode())
             git_config.write_to_path()
-            write_log_message(
-                "INFO",
-                f"Changed the {entry_key.decode()} of remote '{remote_name}' from HTTPS to SSH (only SSH is supported): {new_url}",
+            log.info(
+                f"Remote '{remote_name}': changed {entry_key.decode()} from HTTPS to SSH: {new_url}"
             )
 
 
@@ -3476,7 +3449,7 @@ def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
 # Checks the remote settings at startup, so that problems appear immediately.
 # Files and resources involved: reads and may write .git/config.
 def verify_remote_access():  # test the login early
-    write_log_message("DEBUG", "Checking the remote settings")
+    log.debug("Checking the remote settings")
     remote_name = get_upstream_branch().remote
     convert_remote_to_ssh(remote_name)  # HTTPS becomes SSH
     upstream_branch = get_upstream_branch()
@@ -3486,9 +3459,7 @@ def verify_remote_access():  # test the login early
                 f"Remote '{remote_name}' is not SSH. "
                 f"Run: git remote set-url {remote_name} git@HOST:USER/REPO.git"
             )  # stop without printing the URL, which may hold a password
-    write_log_message(
-        "INFO", f"Pushing to branch '{upstream_branch.name}' at {upstream_branch.url}"
-    )
+    log.info(f"Push target: branch '{upstream_branch.name}' at {upstream_branch.url}")
     if script_settings.SSH_KEY_PATH and not os.path.exists(
         os.path.expanduser(script_settings.SSH_KEY_PATH)
     ):
@@ -3516,9 +3487,8 @@ def verify_free_disk_space():  # a full disk could damage files
         raise FatalError(
             f"Only {work_free} MB free in the temporary directory."
         )  # stop
-    write_log_message(
-        "DEBUG",
-        f"Enough free disk space: repository {repository_free} MB, temporary folder {work_free} MB (at least {script_settings.MIN_FREE_DISK_MB} MB needed)",
+    log.debug(
+        f"Disk space OK: repository {repository_free} MB, temporary folder {work_free} MB free (minimum {script_settings.MIN_FREE_DISK_MB} MB)"
     )  # report
 
 
@@ -3534,41 +3504,32 @@ def verify_free_disk_space():  # a full disk could damage files
 # Files and resources involved: reads .git.
 def log_environment_report():  # details for troubleshooting
     if importlib.metadata.version("dulwich") != TESTED_DULWICH_VERSION:
-        write_log_message(
-            "WARN",
-            f"dulwich {importlib.metadata.version('dulwich')} is installed, but this script was tested with {TESTED_DULWICH_VERSION}. "
-            f"If SHA-256 push or fetch fails, run: pip install dulwich=={TESTED_DULWICH_VERSION}",
+        log.warning(
+            f"Untested dulwich version {importlib.metadata.version('dulwich')} (tested: {TESTED_DULWICH_VERSION}). If SHA-256 push or fetch fails, run: pip install dulwich=={TESTED_DULWICH_VERSION}"
         )
     try:  # the user may have no name
         user_name = getpass.getuser()
     except (KeyError, OSError):
         user_name = "unknown"
-    write_log_message(
-        "INFO",
-        f"This script is process {os.getpid()}, run by user {user_name} on host {platform.node() or 'unknown'}",
+    log.info(
+        f"Process {os.getpid()}, user {user_name}, host {platform.node() or 'unknown'}"
     )  # process
-    write_log_message(
-        "INFO",
-        f"System: {platform.system()} {platform.release()}, Python {platform.python_version()}",
+    log.info(
+        f"System: {platform.system()} {platform.release()}, Python {platform.python_version()}"
     )  # system
-    write_log_message(
-        "INFO",
-        f"Packages: dulwich {importlib.metadata.version('dulwich')}, paramiko {paramiko.__version__}, PyMuPDF {pymupdf.__version__}, psutil {psutil.__version__}",
+    log.info(
+        f"Packages: dulwich {importlib.metadata.version('dulwich')}, paramiko {paramiko.__version__}, PyMuPDF {pymupdf.__version__}, psutil {psutil.__version__}"
     )  # packages
-    write_log_message(
-        "INFO",
-        f"Computer: {get_cpu_count()} CPU core(s) usable, {get_available_memory_megabytes()} MB memory available",
+    log.info(
+        f"Hardware: {get_cpu_count()} CPU core(s), {get_available_memory_megabytes()} MB memory available"
     )  # hardware
-    write_log_message(
-        "INFO",
-        f"Git: on branch {get_upstream_branch().branch}, latest commit {runtime_state.repository.head().decode()[:7]}, object format {runtime_state.repository.object_format.name} (detected automatically)",
+    log.info(
+        f"Repository: branch {get_upstream_branch().branch}, commit {runtime_state.repository.head().decode()[:7]}, {runtime_state.repository.object_format.name}"
     )
     pending_items = get_paths_with_status(
         WORKTREE_CHANGED | WORKTREE_DELETED | STAGED_ANY
     )
-    write_log_message(
-        "INFO", f"{len(pending_items)} file(s) are already waiting to be processed"
-    )
+    log.info(f"{len(pending_items)} changed file(s) found at startup")
 
 
 # ---------------- Git helpers ----------------
@@ -3715,10 +3676,7 @@ def stage_paths(file_paths, failure_message):  # like "git add", including delet
     except Exception as caught_error:
         raise FatalError(f"{failure_message} ({caught_error})")
     for file_path in file_paths:
-        write_log_message(
-            "DEBUG",
-            f"Staged '{file_path}' (its current state goes into the next commit)",
-        )
+        log.debug(f"Staged '{file_path}'")
 
 
 # Adds a rule to .git/info/exclude, which ignores files on this computer only and leaves
@@ -3746,9 +3704,8 @@ def add_local_ignore_rule(ignore_rule):  # ignore without editing .gitignore
             exclude_file.write(b"\n")  # end it
         exclude_file.write(encoded_rule + b"\n")  # add the rule
     forget_status()
-    write_log_message(
-        "INFO",
-        f"Told Git to ignore '{ignore_rule}' on this computer only (written to .git/info/exclude)",
+    log.info(
+        f"Added ignore rule '{ignore_rule}' to .git/info/exclude (this computer only)"
     )  # report
 
 
@@ -3767,9 +3724,8 @@ def exclude_oversized_file(file_path):  # GitHub would refuse it
     )  # escape wildcard characters
     escaped_path = re.sub(r" \Z", r"\\ ", escaped_path)  # escape a trailing space
     add_local_ignore_rule(f"/{escaped_path}")  # anchor at the top folder
-    write_log_message(
-        "WARN",
-        f"'{file_path}' is larger than {format_bytes(script_settings.GITHUB_MAX_FILE_BYTES)}, the file size limit, so it will NOT be uploaded",
+    log.warning(
+        f"Too large, not uploading: '{file_path}' exceeds {format_bytes(script_settings.GITHUB_MAX_FILE_BYTES)}"
     )  # report
 
 
@@ -3827,28 +3783,23 @@ def is_open_elsewhere(file_path, open_files=None):  # is another process using t
 def is_pdf_finished_downloading(file_path, open_files=None):  # complete and unused?
     file_signature = get_file_signature(file_path)  # time and size
     if file_signature is None:  # gone
-        write_decision_message(
-            f"NOT READY '{file_path}': the file no longer exists"
-        )  # report
+        write_decision_message(f"Skipped '{file_path}': it no longer exists")  # report
         return False  # not ready
     age_seconds = get_current_time() - file_signature[0]  # seconds since modified
     if os.path.exists(f"{file_path}.part"):  # download in progress
         write_decision_message(
-            f"NOT READY '{file_path}' (modified {age_seconds}s ago): a .part file exists, so it is still downloading"
+            f"Waiting for '{file_path}': still downloading (.part file present, changed {age_seconds}s ago)"
         )  # report
         return False  # not ready
     if age_seconds < script_settings.PDF_SETTLE_SECONDS:  # changed recently
         write_decision_message(
-            f"NOT READY '{file_path}' (modified {age_seconds}s ago): it must stay unchanged for {script_settings.PDF_SETTLE_SECONDS}s first"
+            f"Waiting for '{file_path}': changed {age_seconds}s ago, needs {script_settings.PDF_SETTLE_SECONDS}s without changes"
         )  # report
         return False  # not ready
-    write_log_message(
-        "DEBUG",
-        f"Checking that no other program still has '{file_path}' open (it could still be writing)",
-    )
+    log.debug(f"Checking whether another program has '{file_path}' open")
     if is_open_elsewhere(file_path, open_files):  # still open
         write_decision_message(
-            f"NOT READY '{file_path}' (modified {age_seconds}s ago): another program has it open"
+            f"Waiting for '{file_path}': open in another program (changed {age_seconds}s ago)"
         )  # report
         return False  # not ready
     return True  # ready
@@ -3876,24 +3827,22 @@ def list_pdfs_to_compress(
         modified_time, size_in_bytes = file_signature  # split the pair
         if current_time - modified_time < script_settings.PDF_SETTLE_SECONDS:  # too new
             write_decision_message(
-                f"NOT READY '{file_path}': changed too recently, will look again later"
+                f"Waiting for '{file_path}': changed too recently"
             )  # report
             continue  # skip
         if (
             runtime_state.skipped_pdfs.get(file_path) == file_signature
         ):  # unchanged since skipped
             continue
-        write_log_message(
-            "DEBUG",
-            f"Found new or changed PDF '{file_path}': {format_bytes(size_in_bytes)}, last changed {current_time - modified_time}s ago",
+        log.debug(
+            f"Found PDF '{file_path}' ({format_bytes(size_in_bytes)}, changed {current_time - modified_time}s ago)"
         )
         candidate_files.append(
             (size_in_bytes, os.fsencode(file_path), file_path)
         )  # sort key and path
     approved_paths = []  # accepted files
-    write_log_message(
-        "DEBUG",
-        f"{len(candidate_files)} PDF(s) could be processed; the batch has room for {maximum_allowed}. Smallest go first",
+    log.debug(
+        f"{len(candidate_files)} candidate PDF(s), room for {maximum_allowed}; smallest first"
     )
     open_files = None
     if candidate_files and sys.platform != "win32":
@@ -3903,7 +3852,7 @@ def list_pdfs_to_compress(
             break  # stop
         if is_pdf_finished_downloading(file_path, open_files):  # passes the checks
             write_decision_message(
-                f"READY '{file_path}': fully downloaded and not in use"
+                f"Ready: '{file_path}' is complete and not in use"
             )  # report
             approved_paths.append(file_path)  # accept
     return approved_paths  # result
@@ -3928,29 +3877,28 @@ def list_other_changed_files(room_files, room_bytes):  # non-PDF changes and del
         if not is_pdf(file_path)
     ]  # changes
     file_paths += get_paths_with_status(WORKTREE_DELETED)  # deletions of any type
-    write_log_message(
-        "DEBUG",
-        f"{len(file_paths)} other change(s) or deletion(s) found; room for {room_files} file(s) and {format_bytes(max(room_bytes, 0))}",
+    log.debug(
+        f"{len(file_paths)} other change(s) found; room for {room_files} file(s), {format_bytes(max(room_bytes, 0))}"
     )
     approved_paths = []  # accepted files
     for file_path in sorted(set(file_paths), key=os.fsencode):  # stable order
         if file_path.lower().endswith(PARTIAL_SUFFIXES) and not is_tracked(file_path):
-            write_decision_message(f"SKIPPED '{file_path}': unfinished download")
+            write_decision_message(f"Skipped '{file_path}': unfinished download")
             continue
         if not os.path.lexists(file_path):  # missing from disk
             if not is_tracked(file_path):  # never known to Git
                 write_decision_message(
-                    f"SKIPPED '{file_path}': it disappeared before it could be staged"
+                    f"Skipped '{file_path}': it disappeared before it could be staged"
                 )  # report
             elif room_files > 0:  # deletion fits
                 write_decision_message(
-                    f"ACCEPTED '{file_path}': it was deleted, so the deletion will be committed"
+                    f"Will commit deletion of '{file_path}'"
                 )  # report
                 room_files -= 1  # use one place
                 approved_paths.append(file_path)  # accept
             else:  # no room
                 write_decision_message(
-                    f"WAITING '{file_path}': the batch is full, so it goes in the next one"
+                    f"Batch full: deletion of '{file_path}' goes in the next one"
                 )  # report
             continue  # next path
         file_signature = get_file_signature(file_path)  # time and size
@@ -3961,22 +3909,20 @@ def list_other_changed_files(room_files, room_bytes):  # non-PDF changes and del
             get_current_time() - modified_time < script_settings.PDF_SETTLE_SECONDS
         ):  # too new
             write_decision_message(
-                f"NOT READY '{file_path}': changed too recently, will look again later"
+                f"Waiting for '{file_path}': changed too recently"
             )  # report
         elif size_in_bytes > script_settings.GITHUB_MAX_FILE_BYTES:  # too large
             if not is_tracked(file_path):  # untracked files can be ignored
                 exclude_oversized_file(file_path)  # ignore it
             write_decision_message(
-                f"SKIPPED '{file_path}': larger than the file size limit"
+                f"Skipped '{file_path}': larger than the file size limit"
             )  # report
         elif room_files <= 0 or room_bytes <= 0:  # batch full
             write_decision_message(
-                f"WAITING '{file_path}': the batch is full, so it goes in the next one"
+                f"Batch full: '{file_path}' goes in the next one"
             )  # report
         else:  # all checks passed
-            write_decision_message(
-                f"ACCEPTED '{file_path}': it will be staged unchanged"
-            )  # report
+            write_decision_message(f"Will stage '{file_path}' unchanged")  # report
             room_files -= 1  # use one place
             room_bytes -= size_in_bytes  # use the space
             approved_paths.append(file_path)  # accept
@@ -4050,25 +3996,20 @@ def validate_source_pdf(file_path, log_label):  # check and log a PDF
             "signed": False,
         }  # proves nothing
     if job_result["verdict"] == 1:  # damaged
-        write_log_message(
-            "WARN", f"DAMAGED PDF '{log_label}': {job_result['reason']}"
-        )  # report
+        log.warning(f"Damaged PDF '{log_label}': {job_result['reason']}")  # report
     elif job_result["verdict"] == 3:  # readable, but the library complained
-        write_log_message(
-            "WARN",
-            f"FLAWED PDF '{log_label}': {job_result['reason']}. It can still be read, so it is kept",
+        log.warning(
+            f"Flawed but readable PDF '{log_label}', keeping it: {job_result['reason']}"
         )
     elif job_result["verdict"] == 2:  # unchecked
-        write_log_message(
-            "WARN",
-            f"COULD NOT CHECK '{log_label}': {job_result['reason']}. The file is kept, because this does not prove it is damaged",
+        log.warning(
+            f"Could not check '{log_label}', keeping it (not proof of damage): {job_result['reason']}"
         )  # report
     else:  # valid
         size_in_bytes = os.path.getsize(file_path)  # file size
         page_details = len(job_result["sizes"])  # page count
-        write_log_message(
-            "INFO",
-            f"GOOD PDF '{log_label}': all checks passed. File {format_bytes(size_in_bytes)}, {page_details} page(s), average {format_bytes(size_in_bytes // page_details)} per page, page sizes: {describe_page_sizes(job_result['sizes'])}",
+        log.info(
+            f"PDF OK: '{log_label}', {format_bytes(size_in_bytes)}, {page_details} page(s), {format_bytes(size_in_bytes // page_details)} per page ({describe_page_sizes(job_result['sizes'])})"
         )  # report
     return job_result  # findings
 
@@ -4090,9 +4031,8 @@ def handle_invalid_pdf(
 ):  # delete or skip a bad PDF
     if check_verdict == 2:  # could not be checked, for example too little memory
         runtime_state.skipped_pdfs[file_path] = file_signature
-        write_log_message(
-            "WARN",
-            f"NOT UPLOADED '{file_path}': it could not be checked (see the reason above). It is kept and retried after a restart or when it changes",
+        log.warning(
+            f"Not uploaded: '{file_path}' could not be checked (reason above). Retried after a restart or when it changes"
         )
         return
     if (
@@ -4103,9 +4043,8 @@ def handle_invalid_pdf(
         runtime_state.skipped_pdfs[file_path] = (
             file_signature  # leave it until it changes
         )
-        write_log_message(
-            "WARN",
-            f"Left bad PDF '{file_path}' in place (not proven damaged, deletion switched off, or it is a link). It is ignored until it changes",
+        log.warning(
+            f"Bad PDF left in place: '{file_path}' (not proven damaged, deletion off, or a link). Ignored until it changes"
         )  # report
         return  # keep the file
     if get_file_signature(
@@ -4119,9 +4058,8 @@ def handle_invalid_pdf(
         raise FatalError(f"Failed to delete '{file_path}': {caught_error}.")  # stop
     with git_lock:
         runtime_state.deleted += 1  # count it
-    write_log_message(
-        "WARN",
-        f"DELETED damaged PDF '{file_path}' from disk (DELETE_INVALID_PDFS=true)",
+    log.warning(
+        f"Deleted damaged PDF '{file_path}' (DELETE_INVALID_PDFS=true)"
     )  # report
 
 
@@ -4148,14 +4086,12 @@ def compare_page_text(
                 "LOST" if updated_version[0] < previous_version[0] else "CHANGED"
             )
             changed_items += 1
-        write_log_message(
-            "INFO" if previous_version == updated_version else "WARN",
-            f"TEXT '{log_label}' page {page_number}: {previous_version[0]} -> {updated_version[0]} characters ({check_verdict})",
+        log.log(
+            logging.DEBUG if previous_version == updated_version else logging.WARNING,
+            f"Text check '{log_label}' page {page_number}: {previous_version[0]} -> {updated_version[0]} characters ({check_verdict.lower()})",
         )
-    write_log_message(
-        "INFO",
-        f"TEXT TOTAL '{log_label}': {sum(character_count for character_count, _ in before_compression)} -> "
-        f"{sum(character_count for character_count, _ in after_compression)} characters, {changed_items} page(s) differ",
+    log.info(
+        f"Text check '{log_label}': {sum(n for n, _ in before_compression)} -> {sum(n for n, _ in after_compression)} characters, {changed_items} page(s) differ"
     )
     return len(before_compression) == len(after_compression) and not changed_items
 
@@ -4177,7 +4113,7 @@ def log_page_sizes(
     used_amount,
 ):
     if not before_compression or len(before_compression) != len(after_compression):
-        write_log_message("INFO", f"Page sizes of '{log_label}' could not be measured")
+        log.info(f"Cannot measure page sizes of '{log_label}'")
         return
     extra_note = "" if used_amount else " (the copy is NOT used; shown for information)"
     for page_number, (previous_version, updated_version) in enumerate(
@@ -4190,21 +4126,16 @@ def log_page_sizes(
             job_result = f"grew by {format_bytes(-size_change)}"
         else:
             job_result = "no change"
-        write_log_message(
-            "INFO",
-            f"PAGE SIZE '{log_label}' page {page_number}/{len(before_compression)}: before {format_bytes(previous_version[0])} "
-            f"(images {format_bytes(previous_version[1])}, {previous_version[2]} image(s)) -> after {format_bytes(updated_version[0])} "
-            f"(images {format_bytes(updated_version[1])}, {updated_version[2]} image(s)): {job_result}{extra_note}",
+        log.debug(
+            f"Page size '{log_label}' {page_number}/{len(before_compression)}: {format_bytes(previous_version[0])} (images {format_bytes(previous_version[1])}, {previous_version[2]}) -> {format_bytes(updated_version[0])} (images {format_bytes(updated_version[1])}, {updated_version[2]}): {job_result}{extra_note}"
         )
     for item_name, page_details, total_amount in (
         ("before", before_compression, original_size),
         ("after", after_compression, new_size),
     ):
         on_pages = sum(pdf_page[0] for pdf_page in page_details)
-        write_log_message(
-            "INFO",
-            f"SIZE BREAKDOWN '{log_label}' {item_name}: file {format_bytes(total_amount)} = pages {format_bytes(on_pages)} "
-            f"+ file structure and other data {format_bytes(max(total_amount - on_pages, 0))}",
+        log.info(
+            f"Size of '{log_label}' {item_name} compression: {format_bytes(total_amount)} total = {format_bytes(on_pages)} pages + {format_bytes(max(total_amount - on_pages, 0))} other data"
         )
 
 
@@ -4217,20 +4148,14 @@ def log_page_sizes(
 # Files and resources involved: none.
 def log_inventory(log_label, file_content):  # what is inside, before compression
     for item_name, current_value in file_content["document"].items():
-        write_log_message(
-            "INFO", f"CONTENT '{log_label}' {item_name}: {current_value or 'none'}"
-        )
+        log.info(f"Contents of '{log_label}', {item_name}: {current_value or 'none'}")
     for page_number, pdf_page in enumerate(file_content["pages"], 1):
         page_pictures = ", ".join(
             f"{form_widget}x{height_in_pixels} px"
             for _, form_widget, height_in_pixels in pdf_page["pictures"]
         )
-        write_log_message(
-            "INFO",
-            f"CONTENT '{log_label}' page {page_number}: {sum(pdf_page['words'].values())} word(s), "
-            f"{len(pdf_page['pictures'])} picture(s){f' ({page_pictures})' if page_pictures else ''}, "
-            f"{pdf_page['drawings']} drawing(s), {len(pdf_page['links'])} link(s), "
-            f"{len(pdf_page['comments'])} comment(s), {len(pdf_page['form fields'])} form field(s)",
+        log.debug(
+            f"Contents of '{log_label}' page {page_number}: {sum(pdf_page['words'].values())} words, {len(pdf_page['pictures'])} pictures{f' ({page_pictures})' if page_pictures else ''}, {pdf_page['drawings']} drawings, {len(pdf_page['links'])} links, {len(pdf_page['comments'])} comments, {len(pdf_page['form fields'])} form fields"
         )
 
 
@@ -4254,8 +4179,8 @@ def compare_content(
         or not after_compression
         or len(before_compression["pages"]) != len(after_compression["pages"])
     ):
-        write_log_message(
-            "WARN", f"VERIFY '{log_label}': the contents could not be compared"
+        log.warning(
+            f"Verify failed for '{log_label}': the contents could not be compared"
         )
         return False
     found_problems = []
@@ -4295,16 +4220,12 @@ def compare_content(
         if matching_items:
             found_problems.append(f"page {page_number}: {'; '.join(matching_items)}")
         else:
-            write_log_message(
-                "INFO",
-                f"VERIFY '{log_label}' page {page_number}: OK, words, pictures, drawings, links, comments, form fields and appearance match",
-            )
+            log.debug(f"Verify OK: '{log_label}' page {page_number}")
     for problem_text in found_problems:
-        write_log_message("WARN", f"VERIFY FAILED '{log_label}': {problem_text}")
+        log.warning(f"Verify failed for '{log_label}': {problem_text}")
     if not found_problems:
-        write_log_message(
-            "INFO",
-            f"VERIFY '{log_label}': everything checked is still there, including title and bookmarks",
+        log.info(
+            f"Verify passed: '{log_label}' matches the original in everything checked"
         )
     return not found_problems
 
@@ -4377,9 +4298,8 @@ def compress_with_retries(
             )  # the check itself could not finish
         else:
             ran_out_of_resources |= result_status in ("timeout", "killed")
-        write_log_message(
-            "WARN",
-            f"Compression attempt {attempt_number} of {script_settings.MAX_COMPRESSION_ATTEMPTS} gave no usable copy of '{log_label}' (failed, damaged, or page sizes differ)",
+        log.warning(
+            f"Compression attempt {attempt_number}/{script_settings.MAX_COMPRESSION_ATTEMPTS} failed for '{log_label}' (error, damaged copy or different page sizes)"
         )  # report
         if attempt_number < script_settings.MAX_COMPRESSION_ATTEMPTS:
             wait_before_retry(retry_delay)  # memory may be free again later
@@ -4437,34 +4357,26 @@ def replace_original_atomically(
             os.stat(runtime_state.staging_directory).st_dev
             != os.lstat(target_path).st_dev
         ):  # other disk
-            write_log_message(
-                "WARN",
-                f"'{target_path}' is on another disk than .git, so replacing it is not done in one safe step",
+            log.warning(
+                f"'{target_path}' is on a different disk from .git, so it cannot be replaced in one safe step"
             )  # warn
-        write_log_message(
-            "DEBUG",
-            f"Copying the compressed PDF to {staging_path} and comparing it byte by byte before using it",
-        )
+        log.debug(f"Copying the smaller PDF to {staging_path} and comparing bytes")
         # First put the new version beside the repository under a temporary name and
         # compare it byte by byte.
         shutil.copyfile(compressed_path, staging_path)  # copy the content
         if sys.platform != "win32":  # a read-only copy could not be flushed there
             shutil.copymode(target_path, staging_path)  # copy the permissions
         if not filecmp.cmp(compressed_path, staging_path, shallow=False):
-            write_log_message(
-                "WARN",
-                f"NOT REPLACED '{target_path}': the staged copy differs from the compressed file",
+            log.warning(
+                f"Not replaced: '{target_path}' (the staged copy differs from the compressed file)"
             )
             return False  # keep the original
         if get_file_signature(target_path) != expected_signature:  # original changed
-            write_log_message(
-                "WARN",
-                f"NOT REPLACED '{target_path}': the original changed while it was being compressed",
+            log.warning(
+                f"Not replaced: '{target_path}' changed during compression"
             )  # report
             return False  # keep it
-        write_log_message(
-            "DEBUG", f"Replacing {target_path} with the checked, smaller copy"
-        )
+        log.debug(f"Replacing '{target_path}' with the verified smaller copy")
         # Only then rename it over the original. A rename happens completely or not at
         # all.
         flush_to_disk(staging_path)  # the data must be on disk before the rename
@@ -4475,9 +4387,8 @@ def replace_original_atomically(
         flush_to_disk(os.path.dirname(target_path) or ".")  # and so must the rename
         return True  # replaced
     except OSError as caught_error:  # file system failure
-        write_log_message(
-            "WARN",
-            f"NOT REPLACED '{target_path}', original left untouched: {caught_error}",
+        log.warning(
+            f"Not replaced: '{target_path}', original untouched: {caught_error}"
         )  # report
         return False  # original untouched
     finally:  # in every case
@@ -4495,10 +4406,7 @@ def replace_original_atomically(
 # Before a PDF is blamed and deleted, proves that the compressor itself works.
 # Files and resources involved: temporary folder.
 def test_compressor():  # prove the library works before deleting
-    write_log_message(
-        "DEBUG",
-        "A PDF failed to compress several times. Testing the compressor on a blank PDF before blaming the file",
-    )
+    log.debug("Compression keeps failing; testing the compressor on a blank PDF")
     with tempfile.TemporaryDirectory(dir=runtime_state.work_directory) as folder_path:
         compress_blank_pdf(folder_path)
 
@@ -4561,9 +4469,8 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
     if file_signature is None:
         return  # removed before work began
     original_size = file_signature[1]  # size before
-    write_log_message(
-        "INFO",
-        f"===== PDF {job_position} '{file_path}' ({format_bytes(original_size)}): check, compress, check the copy, replace, stage =====",
+    log.info(
+        f"Processing PDF {job_position} '{file_path}' ({format_bytes(original_size)})"
     )  # announce
     # Stage 1, quick check. It is cheap and avoids giving an obviously broken file to
     # the PDF library.
@@ -4571,16 +4478,11 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
         file_path
     )  # quick check
     if check_verdict != 0:  # failed
-        write_log_message(
-            "WARN", f"Quick check of '{file_path}' failed: {failure_reason}"
-        )  # report
+        log.warning(f"Quick check failed for '{file_path}': {failure_reason}")  # report
         handle_invalid_pdf(file_path, file_signature, check_verdict)  # delete or skip
         return  # never open it
     try:  # always remove the temporary files
-        write_log_message(
-            "DEBUG",
-            f"Making a private copy of '{file_path}' to work on; the original is not touched yet",
-        )
+        log.debug(f"Making a private working copy of '{file_path}'")
         # Stage 2, private copy. All reading and compression uses this copy, so a
         # problem cannot harm your original.
         log_step(file_path, "copying")
@@ -4589,10 +4491,7 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
             not filecmp.cmp(file_path, input_path, shallow=False)
             or get_file_signature(file_path) != file_signature
         ):
-            write_log_message(
-                "WARN",
-                f"'{file_path}' changed while being copied; it will be handled later",
-            )
+            log.warning(f"'{file_path}' changed while being copied; will retry later")
             return
         # Stage 3, full check of every page and object.
         log_step(file_path, "checking for damage")
@@ -4612,10 +4511,8 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
                 "blank"
             ):  # probably a broken download: keep, do not upload
                 runtime_state.skipped_pdfs[file_path] = file_signature
-                write_log_message(
-                    "WARN",
-                    f"NOT UPLOADED '{file_path}': it has errors and empty page(s) {source_details['blank'][:20]}. "
-                    "It is kept on disk; download it again",
+                log.warning(
+                    f"Not uploaded: '{file_path}' has errors and empty page(s) {source_details['blank'][:20]}. Kept on disk; download it again"
                 )
                 return
             with git_lock:
@@ -4624,9 +4521,7 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
                 runtime_state.bytes_before += original_size
             with git_lock:
                 runtime_state.bytes_after += original_size
-            write_log_message(
-                "INFO", f"KEPT ORIGINAL '{file_path}': uploading it unchanged"
-            )
+            log.info(f"Keeping original '{file_path}' (flawed PDF, uploaded unchanged)")
             stage_paths([file_path], f"Failed to stage '{file_path}'.")
             return
         if source_details["verdict"] != 0:  # not usable
@@ -4636,9 +4531,8 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
             return
         final_size = original_size  # unless replaced
         if source_details["signed"]:  # compressed like any other PDF
-            write_log_message(
-                "WARN",
-                f"'{file_path}' is digitally signed; compressing it makes the signature invalid",
+            log.warning(
+                f"'{file_path}' is digitally signed; compression will invalidate the signature"
             )
         if "content" in source_details:
             log_inventory(file_path, source_details["content"])
@@ -4650,16 +4544,12 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
         # Compression can take a long time. If you or a download changed the file
         # meanwhile, the result is out of date and is thrown away.
         if get_file_signature(file_path) != file_signature:  # changed meanwhile
-            write_log_message(
-                "WARN",
-                f"'{file_path}' changed while being processed; it will be handled again later",
-            )
+            log.warning(f"'{file_path}' changed during processing; will retry later")
             return
         # Never delete a file when the real cause may be a shortage of memory.
         if job_result == 1 and (get_memory_budget_megabytes() or not IS_LINUX):
-            write_log_message(
-                "WARN",
-                f"'{file_path}': the failure may be caused by a lack of memory. The file is NOT deleted",
+            log.warning(
+                f"Not deleting '{file_path}': the failure may be due to low memory"
             )
             job_result = 2
         if job_result == 1:  # bad on every attempt
@@ -4671,9 +4561,8 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
             runtime_state.skipped_pdfs[file_path] = (
                 file_signature  # retried after restart
             )
-            write_log_message(
-                "WARN",
-                f"NOT UPLOADED '{file_path}': compression did not succeed within the time and memory limits. It is retried after a restart or when the file changes",
+            log.warning(
+                f"Not uploaded: '{file_path}' could not be compressed within the time and memory limits. Retried after a restart or when it changes"
             )
             return
         compressed_signature = (
@@ -4694,22 +4583,19 @@ def process_pdf_in_folder(file_path, job_position, job_directory):
         # Stage 5, choose which version to keep: the original if content would change or
         # nothing is saved, otherwise the smaller copy.
         if job_result == 3:  # the original is uploaded so no text is lost
-            write_log_message(
-                "WARN",
-                f"KEPT ORIGINAL '{file_path}': compression would have changed or lost something (see the lines above), so the original is uploaded",
+            log.warning(
+                f"Keeping original '{file_path}': compression would change or lose content (see above)"
             )
         elif compressed_signature[1] >= original_size:  # no usable gain
-            write_log_message(
-                "INFO",
-                f"KEPT ORIGINAL '{file_path}': the compressed copy ({format_bytes(compressed_signature[1])}) is not smaller",
+            log.info(
+                f"Keeping original '{file_path}': compressed copy is not smaller ({format_bytes(compressed_signature[1])})"
             )
         elif replace_original_atomically(output_path, file_path, file_signature):
             final_size = compressed_signature[1]  # new size
             with git_lock:
                 runtime_state.compressed += 1  # count it
-            write_log_message(
-                "INFO",
-                f"COMPRESSED '{file_path}': {format_bytes(original_size)} -> {format_bytes(final_size)}, saved {format_bytes(original_size - final_size)} ({(original_size - final_size) * 100 // original_size}%)",
+            log.info(
+                f"Compressed '{file_path}': {format_bytes(original_size)} -> {format_bytes(final_size)}, saved {format_bytes(original_size - final_size)} ({(original_size - final_size) * 100 // original_size}%)"
             )
         else:  # replacement failed; try again later
             return
@@ -4763,7 +4649,7 @@ def load_memory_list():  # path -> {"tried_mb", "bytes"}
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as caught_error:
-        write_log_message("WARN", f"Cannot read the saved memory list: {caught_error}")
+        log.warning(f"Cannot read the saved low-memory list: {caught_error}")
         return {}
 
 
@@ -4782,7 +4668,7 @@ def save_memory_list(memory_entries):  # a failure only affects this report
             json.dump(memory_entries, list_file, indent=2)
         os.replace(temporary_path, get_memory_list_path())
     except OSError as caught_error:
-        write_log_message("WARN", f"Cannot save the memory list: {caught_error}")
+        log.warning(f"Cannot save the low-memory list: {caught_error}")
 
 
 # Builds the log text for one entry. The limit that failed is a lower bound, and the
@@ -4796,8 +4682,8 @@ def save_memory_list(memory_entries):  # a failure only affects this report
 def describe_memory_need(file_path, list_entry):
     tried_megabytes = list_entry["tried_mb"]
     return (
-        f"'{file_path}' ({format_bytes(list_entry['bytes'])}): needs MORE than {tried_megabytes} MB for one PDF job. "
-        f"The exact amount is unknown; try PDF_MEMORY_LIMIT_MB={tried_megabytes * 2}"
+        f"'{file_path}' ({format_bytes(list_entry['bytes'])}) needs more than {tried_megabytes} MB. "
+        f"Try PDF_MEMORY_LIMIT_MB={tried_megabytes * 2}"
     )
 
 
@@ -4826,16 +4712,12 @@ def update_memory_list(file_path):  # after one PDF was processed
             "tried_mb": tried_megabytes,
             "bytes": file_signature[1],
         }
-        write_log_message(
-            "WARN",
-            f"NEEDS MORE MEMORY: {describe_memory_need(file_path, memory_entries[file_path])}",
+        log.warning(
+            f"Needs more memory: {describe_memory_need(file_path, memory_entries[file_path])}"
         )
     elif file_path not in runtime_state.skipped_pdfs and file_path in memory_entries:
         del memory_entries[file_path]  # it was processed this time
-        write_log_message(
-            "INFO",
-            f"'{file_path}' was processed; removed from the needs-more-memory list",
-        )
+        log.info(f"'{file_path}' processed; removed from the low-memory list")
     else:
         return
     save_memory_list(memory_entries)
@@ -4857,18 +4739,17 @@ def log_memory_list():  # shown at every start
     }
     if memory_entries != saved_bytes:  # forget files that are gone
         save_memory_list(memory_entries)
-    write_log_message("INFO", "===== PDFs THAT NEED MORE MEMORY =====")
+    log.info("Checking for PDFs that earlier needed more memory")
     if not memory_entries:
-        write_log_message("INFO", "None recorded")
+        log.info("No PDFs are waiting for more memory")
     else:
         memory_budget = get_memory_budget_megabytes()
-        write_log_message(
-            "WARN",
-            f"{len(memory_entries)} PDF(s) are NOT uploaded yet. Each PDF job may now use: {f'{memory_budget} MB' if memory_budget else 'no limit'}. They are tried again in this run",
+        log.warning(
+            f"{len(memory_entries)} PDF(s) still not uploaded for lack of memory; retrying (limit per job: {f'{memory_budget} MB' if memory_budget else 'none'})"
         )
         for file_path, list_entry in sorted(memory_entries.items()):
-            write_log_message("WARN", describe_memory_need(file_path, list_entry))
-    write_log_message("INFO", "===== END OF LIST =====")
+            log.warning(describe_memory_need(file_path, list_entry))
+    log.info("End of low-memory list")
 
 
 # Prepares one scan worker: Ctrl+C is left to the main process.
@@ -4935,9 +4816,8 @@ def scan_for_blank_pages(repository_root):
     # Warns about the empty pages found in one PDF.
     # Files and resources involved: none.
     def report_blank_pages(file_path, blank_page_numbers):
-        write_log_message(
-            "WARN",
-            f"BLANK PAGES '{os.path.relpath(file_path, repository_root)}': {len(blank_page_numbers)} empty page(s): {blank_page_numbers[:20]}",
+        log.warning(
+            f"Empty pages in '{os.path.relpath(file_path, repository_root)}': {len(blank_page_numbers)} page(s) {blank_page_numbers[:20]}"
         )
 
     for item_name in sorted(get_changed_pdfs()):  # unchanged PDFs are not checked
@@ -4967,13 +4847,10 @@ def scan_for_blank_pages(repository_root):
                 json.dump(result_cache, cache_file)
             os.replace(cache_path + ".new", cache_path)
         except OSError as caught_error:
-            write_log_message(
-                "WARN", f"Cannot save the blank page results: {caught_error}"
-            )
+            log.warning(f"Cannot save the empty-page results: {caught_error}")
 
-    write_log_message(
-        "INFO",
-        f"Blank page check: {len(pending_items)} PDF(s) to look at, {len(result_cache)} already known",
+    log.info(
+        f"Empty-page check: {len(pending_items)} PDF(s) to check, {len(result_cache)} already known"
     )
     if pending_items:
         worker_count = min(
@@ -5003,13 +4880,12 @@ def scan_for_blank_pages(repository_root):
                     shown_text = os.path.relpath(file_path, repository_root).replace(
                         os.sep, "/"
                     )
-                    write_log_message(
-                        "INFO",
-                        f"BLANK CHECK {finished_count}/{len(pending_items)} done: '{shown_text}'",
+                    log.info(
+                        f"Empty-page check {finished_count}/{len(pending_items)}: '{shown_text}'"
                     )
                     if blank_page_numbers is None:
-                        write_log_message(
-                            "WARN", f"BLANK CHECK '{shown_text}': {caught_error}"
+                        log.warning(
+                            f"Empty-page check failed for '{shown_text}': {caught_error}"
                         )
                         continue
                     result_cache[shown_text] = [
@@ -5022,15 +4898,13 @@ def scan_for_blank_pages(repository_root):
                     if finished_count % 10 == 0:
                         save_blank_page_results()
             except multiprocessing.TimeoutError:
-                write_log_message(
-                    "WARN",
-                    "Blank page check: no result for 30 minutes; skipping the rest",
+                log.warning(
+                    "Empty-page check: no result for 30 minutes, skipping the rest"
                 )
             finally:
                 save_blank_page_results()  # keeps progress, also after Ctrl+C
-    write_log_message(
-        "INFO",
-        f"Blank page check done: {len(file_signatures)} PDF(s), {matching_items} with empty pages",
+    log.info(
+        f"Empty-page check done: {len(file_signatures)} PDF(s), {matching_items} with empty pages"
     )
 
 
@@ -5069,15 +4943,13 @@ def is_batch_ready(
         and size_in_bytes < script_settings.MAX_BATCH_BYTES
         and age_seconds < script_settings.MAX_SECONDS_BETWEEN_PUSHES
     ):
-        write_log_message(
-            "DEBUG",
-            f"Not pushing yet: {files_involved}/{script_settings.MAX_BATCH_SIZE} file(s), {format_bytes(size_in_bytes)}/{format_bytes(script_settings.MAX_BATCH_BYTES)}, "
-            f"{age_seconds}/{script_settings.MAX_SECONDS_BETWEEN_PUSHES}s since last push; any one limit starts a push",
+        log.debug(
+            f"Batch not ready: {files_involved}/{script_settings.MAX_BATCH_SIZE} files, {format_bytes(size_in_bytes)}/{format_bytes(script_settings.MAX_BATCH_BYTES)}, {age_seconds}/{script_settings.MAX_SECONDS_BETWEEN_PUSHES}s"
         )
         return False  # wait
-    write_log_message(
-        "INFO",
-        f"Time to push: {files_involved} file(s) (limit {script_settings.MAX_BATCH_SIZE}), {format_bytes(size_in_bytes)} (limit {format_bytes(script_settings.MAX_BATCH_BYTES)}), {format_duration(age_seconds)} since last push (limit {format_duration(script_settings.MAX_SECONDS_BETWEEN_PUSHES)})",
+    log.log(
+        logging.INFO if files_involved else logging.DEBUG,
+        f"Batch ready: {files_involved} file(s), {format_bytes(size_in_bytes)}, {format_duration(age_seconds)} since the last one",
     )
     return True
 
@@ -5101,9 +4973,7 @@ def stage_other_changed_files():  # stage everything else
     )  # choose
     if not file_paths:  # none
         return  # nothing to do
-    write_log_message(
-        "INFO", f"Staging {len(file_paths)} non-PDF change(s) and deletion(s)"
-    )  # announce
+    log.info(f"Staging {len(file_paths)} non-PDF change(s) and deletion(s)")  # announce
     stage_paths(file_paths, "Failed to stage additional files.")  # stage them
 
 
@@ -5150,9 +5020,7 @@ def ensure_identity():
             current_value.encode("utf-8", "surrogateescape"),
         )
         git_config.write_to_path()
-        write_log_message(
-            "INFO", f"Saved user.{entry_key} = '{current_value}' in .git/config"
-        )
+        log.info(f"Saved Git user.{entry_key} = '{current_value}' in .git/config")
 
 
 # Returns the author text "Name <email>" from the Git configuration and stops if either
@@ -5189,12 +5057,9 @@ def commit_staged_batch():  # record the batch
         f"Auto-sync commit ({len(file_paths)} files) - {time_text}"  # commit message
     )
     for file_path in file_paths:  # each file
-        write_log_message("DEBUG", f"This commit includes: {file_path}")  # list it
+        log.debug(f"In this commit: {file_path}")  # list it
     commit_identity = get_identity()
-    write_log_message(
-        "INFO",
-        f"I am now saving the staged files as a commit on this computer. Commit message: {log_text}",
-    )
+    log.info(f"Committing locally: {log_text}")
     try:
         commit_id = runtime_state.repository.get_worktree().commit(
             message=log_text.encode(), author=commit_identity, committer=commit_identity
@@ -5202,10 +5067,7 @@ def commit_staged_batch():  # record the batch
     except Exception as caught_error:
         raise FatalError(f"Git commit failed: {caught_error}")
     forget_status()
-    write_log_message(
-        "INFO",
-        f"Commit {commit_id.decode()[:7]} was created on this computer. It is NOT pushed to the remote yet; the upload thread will push it next.",
-    )
+    log.info(f"Commit {commit_id.decode()[:7]} created locally; not pushed yet")
 
 
 # Returns every file of a commit as path -> (mode, object id).
@@ -5312,10 +5174,7 @@ def update_working_files(old_id, new_id):  # like a checkout that never loses ed
             raise FatalError(
                 f"Uncommitted '{item_name}' clashes with an incoming change; nothing was changed."
             )
-    write_log_message(
-        "DEBUG",
-        f"Updating {len(changed_items)} file(s) in your folder to match the incoming commits",
-    )
+    log.debug(f"Updating {len(changed_items)} file(s) to match the new remote commits")
     git_index = git_repository.open_index()
     for file_path in changed_items:  # deletions first, so a folder can replace a file
         if file_path not in updated_version:
@@ -5360,12 +5219,9 @@ def rebase_onto_upstream():  # replay local commits on the remote ones
         git_repository.head(),
         git_repository.refs[upstream_branch.tracking],
     )
-    write_log_message(
-        "DEBUG",
-        "Comparing with the remote: are there commits there that are missing here?",
-    )
+    log.debug("Checking for new commits on the remote")
     if count_commits(upstream_id, local_id) == 0:  # nothing new remotely
-        write_log_message("DEBUG", "No new remote commits, so no rebase is needed")
+        log.debug("No new remote commits; no rebase needed")
         return
     commit_walker = git_repository.get_walker(
         include=[local_id], exclude=[upstream_id], order="topo", reverse=True
@@ -5376,9 +5232,8 @@ def rebase_onto_upstream():  # replay local commits on the remote ones
             raise FatalError(
                 "A local merge commit cannot be rebased; a person must resolve it."
             )
-        write_log_message(
-            "DEBUG",
-            f"Re-applying local commit {list_entry.commit.get_id(git_repository.object_format).decode()[:7]} on top of {newest_commit.decode()[:7]}",
+        log.debug(
+            f"Rebasing local commit {list_entry.commit.get_id(git_repository.object_format).decode()[:7]} onto {newest_commit.decode()[:7]}"
         )
         newest_commit = replay_commit(
             list_entry.commit.get_id(git_repository.object_format), newest_commit
@@ -5387,9 +5242,8 @@ def rebase_onto_upstream():  # replay local commits on the remote ones
     if not git_repository.refs.set_if_equals(b"HEAD", local_id, newest_commit):
         raise FatalError("HEAD changed during the rebase; check git status.")
     forget_status()
-    write_log_message(
-        "INFO",
-        f"Moved local commits on top of the new ones from {upstream_branch.name}; latest commit is now {newest_commit.decode()[:7]}",
+    log.info(
+        f"Rebased local commits onto {upstream_branch.name}; latest commit is {newest_commit.decode()[:7]}"
     )
 
 
@@ -5438,19 +5292,22 @@ def check_internet():
     ping_answers = []
     for server_host in PING_HOSTS:
         ping_answers.append(ping_host(server_host))
-        write_log_message(
-            "DEBUG",
-            f"Ping {server_host}: {'answered' if ping_answers[-1] else 'no answer'}",
+        log.debug(
+            f"Ping {server_host}: {'answered' if ping_answers[-1] else 'no answer'}"
         )
     internet_is_working = any(ping_answers)
     changed_items = internet_is_working != runtime_state.online
     runtime_state.online = internet_is_working
-    write_log_message(
-        ("INFO" if internet_is_working else "WARN") if changed_items else "DEBUG",
+    log.log(
         (
-            "The internet is working, so I can push your commits to the remote."
+            (logging.INFO if internet_is_working else logging.WARNING)
+            if changed_items
+            else logging.DEBUG
+        ),
+        (
+            "Internet is up; commits can be pushed"
             if internet_is_working
-            else "There is no internet. I will keep compressing and committing, and push when the connection comes back."
+            else "No internet; compressing and committing continue, push will wait"
         ),
     )
     if internet_is_working:
@@ -5518,7 +5375,7 @@ def push_oldest_commit():
     upstream_branch = get_upstream_branch()
     time_limit_seconds = script_settings.GIT_NETWORK_TIMEOUT_SECONDS
     if not getattr(thread_local, "remote_tested", False):
-        write_log_message("INFO", "UPLOAD: connecting to the remote to test the login")
+        log.info("Push: testing the login to the remote")
         result_status, current_value = run_in_worker_process(
             "list remote",
             time_limit_seconds,
@@ -5535,7 +5392,7 @@ def push_oldest_commit():
                 "(SHA-1 and SHA-256). Use a remote with the same format."
             )
         thread_local.remote_tested = True
-    write_log_message("INFO", "UPLOAD: checking the remote for new commits")
+    log.info("Push: checking the remote for new commits")
     # Download first, so that our commit can be placed after anything new on the remote.
     result_status, _ = run_in_worker_process(
         "fetch",
@@ -5563,9 +5420,8 @@ def push_oldest_commit():
         file_signature[1] for file_signature in file_signatures if file_signature
     )
     short_name = commit_id.decode()[:7]
-    write_log_message(
-        "INFO",
-        f"I am starting to push commit {short_name} to the remote. It has {len(changed_items)} file(s), {format_bytes(size_in_bytes)} in total. Please wait until I say the push is complete.",
+    log.info(
+        f"Push started: commit {short_name}, {len(changed_items)} file(s), {format_bytes(size_in_bytes)}"
     )
     started_at = get_current_time()
     result_status, _ = run_in_worker_process(
@@ -5585,9 +5441,9 @@ def push_oldest_commit():
         runtime_state.pushes += 1
         runtime_state.files_pushed += len(changed_items)
         runtime_state.bytes_pushed += size_in_bytes
-    write_log_message(
-        "SUCCESS",
-        f"The push worked: commit {short_name} is now on the remote. It took {format_duration(get_current_time() - started_at)}.",
+    log.log(
+        SUCCESS,
+        f"Push complete: commit {short_name} is on the remote (took {format_duration(get_current_time() - started_at)})",
     )
     return True
 
@@ -5609,10 +5465,9 @@ def push_in_background():
     while not shutdown_requested.is_set():
         wake_pusher.clear()
         if not runtime_state.online or get_oldest_unpushed_commit() is None:
-            write_log_message(
-                "DEBUG",
+            log.debug(
                 "Push thread is waiting: "
-                + ("nothing to push" if runtime_state.online else "no internet"),
+                + ("nothing to push" if runtime_state.online else "no internet")
             )
             wake_pusher.wait(script_settings.CHECK_INTERVAL_SECONDS)
             continue
@@ -5620,9 +5475,8 @@ def push_in_background():
             retry_delay, failure_count = get_first_retry_delay(), 0
             continue
         failure_count += 1
-        write_log_message(
-            "WARN",
-            f"Push attempt {failure_count} did not work, so this commit is NOT on the remote yet. It is safe on this computer and I will try again.",
+        log.warning(
+            f"Push attempt {failure_count} failed. The commit is safe on this computer and will be retried"
         )
         if 0 < script_settings.NETWORK_MAX_ATTEMPTS <= failure_count:
             raise FatalError(f"Pull/push still failing after {failure_count} attempts.")
@@ -5652,9 +5506,7 @@ def run_guarded(target_function, *positional_arguments):
     except StopSignal:
         pass  # shutting down
     except BaseException as caught_error:
-        write_log_message(
-            "WARN", f"Background thread failed:\n{traceback.format_exc()}"
-        )
+        log.warning("Background thread failed", exc_info=True)
         runtime_state.thread_error = caught_error
     finally:
         wake_scheduler.set()
@@ -5673,7 +5525,7 @@ def start_thread(item_name, target_function, *positional_arguments):
         name=item_name,
         daemon=True,
     )
-    write_log_message("DEBUG", f"Starting background thread '{item_name}'")
+    log.debug(f"Starting background thread '{item_name}'")
     job_thread.start()
     return job_thread
 
@@ -5696,18 +5548,14 @@ def process_pdf(file_path, runs_alone):
     except FileNotFoundError:
         if os.path.lexists(file_path):
             raise  # something else is missing
-        write_log_message(
-            "WARN", f"'{file_path}' was removed or renamed while being processed"
-        )
+        log.warning(f"'{file_path}' was removed or renamed during processing")
         return
     finally:
         current_steps.pop(threading.current_thread().name, None)
     with git_lock:
         runtime_state.finished += 1
-    write_log_message(
-        "INFO",
-        f"FINISHED with '{file_path}' after {int(time.monotonic() - started_at)}s "
-        f"({runtime_state.finished} done, {len(queued_pdf_paths)} waiting in the queue)",
+    log.info(
+        f"Done with '{file_path}' in {int(time.monotonic() - started_at)}s ({runtime_state.finished} done, {len(queued_pdf_paths)} waiting)"
     )
     has_failed = thread_local.memory_failed_mb is not None
     if has_failed and file_path in runtime_state.skipped_pdfs and not runs_alone:
@@ -5715,7 +5563,7 @@ def process_pdf(file_path, runs_alone):
             script_settings.PDF_WORKERS > 1
             and script_settings.PDF_MEMORY_LIMIT_MB == "auto"
         ):
-            write_log_message("INFO", f"'{file_path}' will be tried again on its own")
+            log.info(f"Will retry '{file_path}' alone, with all available memory")
             del runtime_state.skipped_pdfs[file_path]
             solo_paths.add(file_path)
             return
@@ -5749,7 +5597,7 @@ def start_pdf_jobs():
             list_pdfs_to_compress(free_slots, excluded_items=set(active_pdf_jobs))
         )
         if queued_pdf_paths:
-            write_log_message("INFO", f"{len(queued_pdf_paths)} PDF(s) are ready")
+            log.info(f"{len(queued_pdf_paths)} PDF(s) ready to process")
     # Start jobs until every worker is busy, the batch is full or the queue is empty. A
     # PDF that needs all the memory runs only when nothing else is running.
     while (
@@ -5805,47 +5653,38 @@ def stop_background_work():
 # Files and resources involved: everything the script uses.
 def run_synchronization():  # startup and main loop
     apply_options()  # load settings
+    setup_logging(script_settings.LOG_LEVEL_NUMBER)
     if script_settings.LOG_LEVEL_NUMBER == 1:
         start_detailed_logging()
     elif script_settings.LOG_LEVEL_NUMBER == 2:
         sys.addaudithook(log_system_event)  # file actions only
-    write_log_message(
-        "INFO",
-        "Auto git sync starting. Line format: date time [LEVEL] [process id] function: message. DEBUG=step detail, INFO=normal events, WARN=a problem, FATAL=the script stops, SUCCESS=push done",
+    log.info(
+        "Auto git sync starting. Levels: DEBUG=detail, INFO=normal, WARNING=needs attention, CRITICAL=script stops, SUCCESS=pushed to the remote"
     )  # first message
-    write_log_message(
-        "INFO",
-        "HOW TO READ THIS LOG: INFO is normal activity, SUCCESS means work reached "
-        "the remote, WARN is a problem to look at and FATAL means the script stopped. "
-        "The order of work is: find changed files, check and compress PDFs, stage "
-        "them, commit a batch on this computer, then push it. A commit is only safe "
-        "on the remote after a SUCCESS line says so.",
+    log.debug(
+        "Order of work: find changes, check and compress PDFs, stage, commit locally, push"
     )
     acquire_single_instance_lock()  # one copy only
-    write_log_message("INFO", "STARTUP: Opening the Git repository")
+    log.info("Startup: opening the Git repository")
     enter_repository_root()  # open the repository
     ensure_identity()  # fail or ask now, not at the first commit
-    write_log_message("INFO", "STARTUP: Preparing the temporary folder")
+    log.info("Startup: preparing the temporary folder")
     prepare_temporary_directory()  # also removes old leftovers
-    write_log_message("INFO", "STARTUP: Checking the remote settings")
+    log.info("Startup: checking the remote settings")
     verify_remote_access()  # test the login
     start_following_extra_logs()  # other logs
     log_all_options()  # show settings
-    write_log_message(
-        "INFO",
-        "STARTUP: Looking for new and changed files (can take a while in a large repository)",
-    )
+    log.info("Startup: scanning for changed files (large repositories take longer)")
     log_environment_report()  # show details
     verify_free_disk_space()  # disk check
     log_memory_list()  # PDFs an earlier run could not handle
     if script_settings.CHECK_BLANK_PAGES_AT_START:
-        write_log_message("INFO", "Checking new and changed PDFs for empty pages")
+        log.info("Startup: checking changed PDFs for empty pages")
         scan_for_blank_pages(os.getcwd())
-    write_log_message("INFO", "STARTUP: Checking the internet connection")
+    log.info("Startup: checking the internet connection")
     check_internet()
-    write_log_message(
-        "INFO",
-        f"Startup checks passed; {script_settings.PDF_WORKERS} compression worker(s) (stop with Ctrl+C)",
+    log.info(
+        f"Startup complete with {script_settings.PDF_WORKERS} compression worker(s). Press Ctrl+C to stop"
     )
     runtime_state.started = runtime_state.last_push = runtime_state.last_heartbeat = (
         get_current_time()
@@ -5888,17 +5727,11 @@ def run_synchronization():  # startup and main loop
 @with_git_lock
 def log_overview(files_involved, size_in_bytes, age_seconds):
     tracking_reference = runtime_state.repository.refs[get_upstream_branch().tracking]
-    write_log_message(
-        "DEBUG",
-        f"OVERVIEW cycle {runtime_state.cycle}: internet {'up' if runtime_state.online else 'down'}; "
-        f"{len(active_pdf_jobs)} of {script_settings.PDF_WORKERS} workers busy; {len(queued_pdf_paths)} PDF(s) queued; "
-        f"batch {files_involved} file(s), {format_bytes(size_in_bytes)}, {age_seconds}s old; "
-        f"{count_commits(runtime_state.repository.head(), tracking_reference)} commit(s) not pushed",
+    log.debug(
+        f"Cycle {runtime_state.cycle}: internet {'up' if runtime_state.online else 'down'}, {len(active_pdf_jobs)}/{script_settings.PDF_WORKERS} workers busy, {len(queued_pdf_paths)} queued, batch {files_involved} file(s) {format_bytes(size_in_bytes)} {age_seconds}s old, {count_commits(runtime_state.repository.head(), tracking_reference)} unpushed commit(s)"
     )
     for file_path, job_thread in active_pdf_jobs.items():
-        write_log_message(
-            "DEBUG", f"OVERVIEW {job_thread.name} is working on '{file_path}'"
-        )
+        log.debug(f"{job_thread.name} is working on '{file_path}'")
 
 
 # Says when there is nothing left to compress, and whether it has all been uploaded.
@@ -5941,48 +5774,32 @@ def log_completion_status():
     staged_count = count_staged_files()
     unpushed_count = count_commits(git_repository.head(), tracking_reference)
     too_large_count = max(too_large_count, runtime_state.oversized)
-    log_level_name = "INFO"
+    log_level_name = logging.INFO
 
+    waiting = (
+        f"{other_change_count} to stage, {staged_count} to commit, "
+        f"{unpushed_count} commit(s) to push"
+    )
     if to_compress:
-        log_text = (
-            f"WE STILL NEED TO COMPRESS: {len(to_compress)} PDF(s) are not finished yet. "
-            "Some may still be downloading."
-        )
-        if staged_count or unpushed_count:
-            log_text += (
-                f" Also, not everything is pushed: {staged_count} file(s) are waiting to be "
-                f"committed and {unpushed_count} commit(s) are waiting to be pushed."
-            )
+        log_text = f"Status: {len(to_compress)} PDF(s) left to compress ({waiting})"
     elif staged_count or unpushed_count or other_change_count:
-        log_text = (
-            "COMPRESSED BUT NOT PUSHED: no PDFs are left to compress, but not "
-            f"everything is on the remote yet. {other_change_count} change(s) still need staging, "
-            f"{staged_count} file(s) are waiting to be committed, and {unpushed_count} commit(s) "
-            "are waiting to be pushed."
-        )
+        log_text = f"Status: compression done, upload pending ({waiting})"
         if not runtime_state.online:
-            log_text += " There is no internet, so I will push when it comes back."
+            log_text += ". Waiting for the internet"
     elif failed_pdfs or too_large_count:
-        log_level_name = "WARN"
-        log_text = (
-            "NOT EVERYTHING IS PUSHED: nothing else is waiting, but some files could "
-            "not be uploaded (details below)."
-        )
+        log_level_name = logging.WARNING
+        log_text = "Status: finished, but some files were not uploaded"
     else:
-        log_level_name = "SUCCESS"
-        log_text = (
-            "ALL PUSHED: there is nothing left to compress, commit or push. "
-            "I am now waiting for new or changed files."
-        )
+        log_level_name = SUCCESS
+        log_text = "Status: everything is pushed. Watching for changes"
     if failed_pdfs:
-        log_level_name = "WARN"
+        log_level_name = logging.WARNING
         log_text += (
-            f" {len(failed_pdfs)} PDF(s) could not be processed and are NOT uploaded, "
-            f"for example: {sorted(failed_pdfs)[:5]}."
+            f". {len(failed_pdfs)} PDF(s) failed, for example {sorted(failed_pdfs)[:5]}"
         )
     if too_large_count:
-        log_level_name = "WARN"
-        log_text += f" {too_large_count} file(s) are too large to upload."
+        log_level_name = logging.WARNING
+        log_text += f". {too_large_count} file(s) too large to upload"
 
     current_time_seconds = get_current_time()
     if (
@@ -5995,7 +5812,7 @@ def log_completion_status():
         log_text,
         current_time_seconds,
     )
-    write_log_message(log_level_name, log_text)
+    log.log(log_level_name, log_text)
 
 
 # Commits the staged batch on this computer and wakes the push thread.
@@ -6026,9 +5843,8 @@ def commit_batch():
 def clean_up(exit_code):  # runs however the script ends
     if not runtime_state.work_directory:  # nothing was started
         return  # done
-    write_log_message(
-        "INFO",
-        f"Shutting down with exit code {exit_code} (0 or 130 = normal stop, anything else = error). Temporary files are removed",
+    log.info(
+        f"Shutting down (exit code {exit_code}; 0 or 130 is a normal stop). Removing temporary files"
     )  # report
     stop_background_work()
     if runtime_state.started:  # the loop ran
@@ -6059,29 +5875,26 @@ def raise_stop_signal(signal_number, stack_frame):  # signal handler
 # Files and resources involved: none.
 def run_script_and_return_exit_code():  # entry point
     if len(sys.argv) > 1:  # arguments given
-        print(
-            f"upload.py: this script takes no arguments (got: {' '.join(sys.argv[1:])}).",
-            file=sys.stderr,
-        )  # explain
+        setup_logging(2)
+        log.critical(f"This script takes no arguments (got: {' '.join(sys.argv[1:])})")
         return 2  # wrong usage
     for output_stream in (sys.stdout, sys.stderr):  # both outputs
         output_stream.reconfigure(errors="backslashreplace")  # odd names must not crash
+    setup_logging(2)  # until the LOG_LEVEL_NUMBER setting is read
     signal.signal(signal.SIGINT, raise_stop_signal)  # Ctrl+C
     signal.signal(signal.SIGTERM, raise_stop_signal)  # service stop
     exit_code = 1  # assume failure
     try:  # catch every ending
         run_synchronization()  # do the work
     except StopSignal:  # asked to stop
-        write_log_message("WARN", "Stop requested (Ctrl+C or service stop)")  # report
+        log.warning("Stop requested (Ctrl+C or service stop)")  # report
         exit_code = 130  # usual code
     except FatalError as caught_error:  # known serious problem
-        write_log_message("FATAL", f"{caught_error} Exiting immediately.")  # report
+        log.critical(f"{caught_error} Stopping now")  # report
     except SystemExit as caught_error:  # option error
         exit_code = caught_error.code  # keep its code
     except Exception:  # anything unexpected
-        write_log_message(
-            "FATAL", f"Unexpected error:\n{traceback.format_exc()}"
-        )  # details
+        log.critical("Unexpected error, stopping", exc_info=True)  # details
     finally:  # always
         clean_up(exit_code)  # tidy up
     return exit_code  # result
